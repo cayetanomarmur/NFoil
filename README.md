@@ -4,9 +4,9 @@
 
 NFoil solves the flow around subsonic airfoils with the same approach as XFOIL: a panel method coupled with an integral boundary layer. It is a fork of [mfoil](https://websites.umich.edu/~kfid/codes.html#mfoil), by Krzysztof J. Fidkowski, with its own solver, compiled with Numba, and a graphical interface. The name stands for *Numba Foil*.
 
-- **Fast**: a polar of 16 angles with 200 panels takes about 0.2 s, some 290 to 350 times less than mfoil, and the same as XFOIL or less.
-- **Robust**: 468 of 468 cold starts converge on 18 airfoils, from 12 to 50 % thick, including blunt trailing edges.
-- **For wind turbines**: optional model for thick sections, polars from −180° to 180°, and export to AeroDyn (OpenFAST).
+- **Fast**: 170 to 430 times faster than mfoil, and similar to the compiled XFOIL, or even faster.
+- **Robust**: converges reliably from a cold start, also on very thick airfoils and blunt trailing edges.
+- **Ready for wind turbines**: optional model for thick airfoils, polars from −180° to 180°, and export to AeroDyn (OpenFAST).
 
 <img src="figs/gui_analysis.png" alt="NFoil interface: polar of the DU 97-W-300 airfoil" width="800"/>
 
