@@ -1,6 +1,6 @@
 # NFoil
 
-**Numba-accelerated viscous airfoil analysis in Python, from thin sections to thick wind-turbine blades.**
+**Numba-accelerated viscous airfoil analysis in Python.**
 
 NFoil solves the flow around subsonic airfoils with the same approach as XFOIL: a panel method coupled with an integral boundary layer. It is a fork of [mfoil](https://websites.umich.edu/~kfid/codes.html#mfoil), by Krzysztof J. Fidkowski, with its own solver, compiled with Numba, and a graphical interface. The name stands for *Numba Foil*.
 
