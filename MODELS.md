@@ -54,38 +54,67 @@ This sets three published modifications of the XFOIL closures. None of the const
 | Shear lag `klag` | `'const'` (5.6) | `'rfoil2025'`: 4.625 − 0.975 tanh(0.8 Hk − 4.48) | RFOIL, revised by TNO [4] |
 | Drag correction `dragcorr` | 0 (none) | `'auto'` (g = 0.45) | [3], eq. 25 |
 
-Comparison with wind-tunnel data, clean, Re = 3·10⁶ (NFoil: Ncrit = 9, Ma = 0.2, 200 panels):
+Comparison with wind-tunnel data, clean, Re = 3·10⁶ (NFoil: Ncrit = 9, Ma = 0.2, 200 panels, slope fitted between −4° and 4°, angle of the first maximum of lift):
 
-| Section | Quantity | Measured | Default | `upgrade()` |
-|---|---|---|---|---|
-| DU 91-W2-250 | cl,max | 1.37 | 1.64 | 1.44 |
-| | max L/D | 128 | 149 | 125 |
-| DU 97-W-300 | cl,max | 1.54 – 1.57 | 1.77 | 1.66 |
-| | max L/D | 98 | 127 | 105 |
-| | cd,min | 0.0103 – 0.0109 | 0.0091 | 0.0104 |
-| DU 00-W2-401 | cl,max | 1.04 (α = 8.5°) | 1.29 (16.5°) | 1.02 (16.5°) |
-| | cl at α = 8.5° | 1.04 | 0.98 | 0.78 |
-| NACA 63₃-418 | cl,max | 1.30 – 1.39 | 1.71 | 1.49 |
-| | cd,min | 0.0060 – 0.0062 | 0.0053 | 0.0060 |
+| Section | | Zero-lift angle | Lift slope (1/deg) | cl,max | Angle of cl,max | max L/D |
+|---|---|---|---|---|---|---|
+| DU 91-W2-250 | measured | −3.2° | 0.126 | 1.37 | 9.2° | 128 |
+| | default | −3.5° | 0.134 | 1.66 | 15.0° | 148 |
+| | `upgrade()` | −3.5° | 0.134 | 1.46 | 10.0° | 125 |
+| DU 97-W-300 | measured | −2.2° | 0.128 | 1.54 – 1.57 | 12.5° | 98 |
+| | default | −2.5° | 0.139 | 1.75 | 13.5° | 125 |
+| | `upgrade()` | −2.4° | 0.140 | 1.65 | 11.5° | 103 |
+| NACA 63₃-418 | measured | – | – | 1.30 – 1.39 | – | – |
+| | default | −3.0° | 0.125 | 1.72 | 17.5° | 146 |
+| | `upgrade()` | −3.0° | 0.125 | 1.51 | 16.0° | 126 |
 
-The set was chosen among nine combinations by comparing with the three DU sections; NACA 63₃-418 was not used for that. The drag correction was calibrated by its authors on DU 97-W-300 and NACA 0012. Measured values: Timmer and van Rooij, J. Solar Energy Eng. 125, 2003; Bak et al. 2022 (DTU Poul la Cour tunnel); Ragheb and Selig 2011.
+Minimum drag: DU 97-W-300, measured 0.0103 – 0.0109, default 0.0091, `upgrade()` 0.0105; NACA 63₃-418, measured 0.0060 – 0.0062, default 0.0053, `upgrade()` 0.0060.
 
-Comparison with the CFD database of Papi et al. [5] (URANS, 18 – 36 % sections, Re = 2.5 – 20·10⁶) at the same Re, Mach and Ncrit = 6. Mean difference NFoil − CFD, and standard deviation between cases:
+Measured values: zero-lift angle, slope, L/D and all those of DU 91-W2-250 from Timmer and van Rooij [7]; angle of maximum lift of DU 97-W-300 from Daniele [8]; cl,max and cd,min of DU 97-W-300 and NACA 63₃-418 from Bak et al. [9], as a range between wind tunnels.
+
+- **Slope.** 6 to 10 % too high on the DU sections, with both models. In RFOIL and XFOIL it is attributed to the shape of the wake, taken from the inviscid solution [10], as here.
+- **Stall.** The default model stalls too late, by almost 6° on DU 91-W2-250. `upgrade()` is within 1° on both DU sections.
+
+The set was chosen among nine combinations by comparing with wind-tunnel data of DU sections; NACA 63₃-418 was not used for that. The drag correction was calibrated by its authors on DU 97-W-300 and NACA 0012, so the drag of DU 97-W-300 is not an independent check.
+
+Coordinates: those of the database of Papi et al. [5], with one correction. Its file `DU-91-W2-250.txt` ends on the lower side at y = 0. The other published coordinates of this section are equal except near the trailing edge, and end at −0.0033 [6]. With the file as it is, the zero-lift angle is −2.6° and cl,max 1.54 (default) and 1.32 (`upgrade()`). With −0.0033 the angle is −3.5°, closer to the −3.2° measured, and this value is used in the tables.
+
+Effect of each change, computed with NFoil with the same settings and coordinates:
+
+| | cl,max DU 91-W2-250 | cl,max NACA 63₃-418 | cl,max DU 97-W-300 | max L/D DU 97-W-300 | cd,min DU 97-W-300 |
+|---|---|---|---|---|---|
+| Default | 1.66 (15°) | 1.72 (17.5°) | 1.75 (13.5°) | 125 | 0.0091 |
+| Only `GA`, `GB` | 1.50 (13°) | 1.58 (16°) | 1.66 (12°) | 124 | 0.0090 |
+| Only `klag = 'rfoil2025'` | 1.60 (12°) | 1.65 (17.5°) | 1.73 (13°) | 125 | 0.0091 |
+| Only `dragcorr = 'auto'` | 1.66 (15°) | 1.72 (17.5°) | 1.75 (13.5°) | 104 | 0.0105 |
+| `upgrade()` | 1.46 (10°) | 1.51 (16°) | 1.65 (11.5°) | 103 | 0.0105 |
+| `upgrade()` with `klag = 'rfoil'` | 1.49 (12°) | 1.56 (15.5°) | 1.65 (12°) | 103 | 0.0105 |
+| `upgrade()` with `xctwake = 4` | 1.51 (10.5°) | 1.60 (18°) | 1.69 (12°) | 84 | 0.0115 |
+
+The physical meaning of each change is in section 4 of the [paper](nfoil.pdf).
+
+Comparison with the CFD results published by Papi et al. [5] (unsteady RANS; no CFD was run for NFoil). NFoil was run on the 21 sections of the database, 18 – 36 % thick, with its coordinates, at the same Re (2.5 – 20·10⁶), Mach and Ncrit = 6. Mean difference NFoil − CFD, and standard deviation between cases:
 
 | | Default, free | `upgrade()`, free | Default, turbulent | `upgrade()`, turbulent |
 |---|---|---|---|---|
-| cl,max | 0 ± 8 % | −11 ± 7 % | +2 ± 4 % | −13 ± 3 % |
-| cd, −4° to 8° | −10 ± 10 % | +5 ± 11 % | −3 ± 9 % | +15 ± 12 % |
-| max L/D | +20 ± 17 % | +1 ± 13 % | +9 ± 6 % | −7 ± 6 % |
+| Zero-lift angle | −0.1 ± 0.2° | −0.1 ± 0.2° | 0.0 ± 0.3° | 0.0 ± 0.4° |
+| Lift slope | +5 ± 4 % | +5 ± 5 % | +6 ± 5 % | +4 ± 8 % |
+| Angle of cl,max | +0.4 ± 2.2° | −2.3 ± 2.6° | +0.8 ± 1.7° | −1.9 ± 2.2° |
+| cl,max | 0 ± 8 % | −11 ± 7 % | +2 ± 5 % | −12 ± 4 % |
+| cd, −4° to 8° | −10 ± 10 % | +5 ± 11 % | −3 ± 8 % | +17 ± 14 % |
+| max L/D | +20 ± 17 % | +1 ± 13 % | +10 ± 7 % | −7 ± 5 % |
 
-The two references disagree: this CFD gives a cl,max 21 – 28 % above the wind-tunnel values of the table above. No value of this database was used to set the model. Of the 5208 points computed with the default model (−10° to 20°, free and turbulent), 5200 converge.
+The Reynolds number is that of the file names; the header of eight files gives another value. The largest differences are on FFA-W3-332, with a slope 18 – 21 % above the CFD, for a reason not found.
+
+The two references disagree: on DU 97-W-300 and NACA 63₃-418 at Re = 2.5·10⁶, this CFD gives a cl,max 22 – 32 % above the wind-tunnel values of the table above. No value of this database was used to set the model. Of the 5580 points computed (−10° to 20°, free and turbulent), 5573 converge with the default model and 5576 with `upgrade()`.
 
 Limits:
 
-- cl,max is still 5 – 15 % high on three of the four sections.
-- **40 % sections: do not rely on `upgrade()`.** On DU 00-W2-401 the maximum agrees, but at the wrong angle, and the lift before stall is worse than with the default model.
-- Rough blades remain poorly predicted. With transition fixed at 5 % on the upper surface, cl,max is 1.43 and 1.42 for the 25 and 30 % sections (1.16 and 1.17 measured), because the thickness added by the roughness is not modelled.
-- The drag correction is meant for angles before stall and trailing edges thinner than 3 % of the chord. For flatbacks, set `M.param.dragcorr = 0`. It was calibrated with a wake of one chord, so keep `M.geom.wakelen = 1`. Its authors report about 10 % on thin airfoils and up to 30 % on thick ones; here, at α = 6° and Re = 3·10⁶, it is 10 % on NACA 0012, 18 % on DU 97-W-300, 44 % on DU 00-W2-401 and 46 % on NACA 4430. The last two are probably too much.
+- The lift slope of the DU sections is 6 – 10 % high, with both models.
+- cl,max is still 5 – 16 % high on the three sections compared with wind-tunnel data.
+- `upgrade()` has not been compared with wind-tunnel data above 30 % thickness, or with the CFD above 36 %.
+- Rough blades remain poorly predicted. With transition fixed at 5 % on the upper surface, cl,max is 1.44 and 1.42 for DU 91-W2-250 and DU 97-W-300 (1.16 and 1.17 measured [7]), because the thickness added by the roughness is not modelled.
+- The drag correction is meant for angles before stall and trailing edges thinner than 3 % of the chord. For flatbacks, set `M.param.dragcorr = 0`. It was calibrated with a wake of one chord, so keep `M.geom.wakelen = 1`. Its authors report about 10 % on thin airfoils and up to 30 % on thick ones; here, at α = 6° and Re = 3·10⁶, it is 10 % on NACA 0012, 18 % on DU 97-W-300 and 46 % on NACA 4430. The last one is probably too much.
 
 Other options: `klag = 'rfoil'` or `'qfoil'`, `xctwake = 4` (RFOIL's shear stress in the wake; in these cases it raised cl,max and, with the drag correction, overpredicted drag) and `lwgap` (length of the dead-air region behind a blunt base in base heights; 1 has been proposed, but it had little effect on the DU sections and reduced convergence with bases over 30 %).
 
@@ -128,7 +157,7 @@ A wider comparison, up to 16° and 50 % thickness, was made before the last corr
 | Set | Converged |
 |---|---|
 | 468 cold starts, 18 airfoils from 12 to 50 % thick, α = −8° to 16°, Re = 10⁶ and 10⁷ | 468 |
-| 5208 polar points on the sections of the CFD database above, α = −10° to 20°, Re = 2.5 to 20·10⁶, free and fully turbulent | 5200 |
+| 5580 polar points on the sections of the CFD database above, α = −10° to 20°, Re = 2.5 to 20·10⁶, free and fully turbulent, default model | 5573 |
 | 1500 random NACA sections, 12 to 40 % thick, α = −18° to 22°, Re = 2·10⁵ to 2·10⁷, Ma ≤ 0.3 | 1475 |
 | 585 extreme shapes, 40 to 80 % thick or with bases of 10 to 40 % of the chord | 533 |
 
@@ -143,3 +172,8 @@ The hardest cases are thick sections at Re < 5·10⁵, deep negative stall, and 
 3. Ramanujam, G., Özdemir, H., and Hoeijmakers, H. W. M.: Improving Airfoil Drag Prediction, Journal of Aircraft, 53(6), 1844–1852, https://doi.org/10.2514/1.C033788, 2016.
 4. Turrini, M., Koodly Ravishankara, A., Fritz, E., and Boorsma, K.: Slender Longer Aerodynamic Blade Enabler (SLABE) – Final Report, TNO 2025 R12861, https://publications.tno.nl/publication/34645553/eJ5MrsFW/TNO-2025-R12861.pdf, 2026.
 5. Papi, F., Melani, P. F., and Bianchini, A.: An open database of high-fidelity, multi-Reynolds airfoil polars for wind turbine blade design, Wind Energ. Sci., 11, 1123–1145, https://doi.org/10.5194/wes-11-1123-2026, 2026. Data: https://doi.org/10.5281/zenodo.17639964
+6. Ashuri, T., and Zhang, J.: CompSim: Cross sectional modeling of geometrical complex and inhomogeneous slender structures, SoftwareX, 6, 155–160, https://doi.org/10.1016/j.softx.2017.04.003, 2017. Coordinates: https://github.com/ElsevierSoftwareX/SOFTX-D-16-00046
+7. Timmer, W. A., and van Rooij, R. P. J. O. M.: Summary of the Delft University Wind Turbine Dedicated Airfoils, Journal of Solar Energy Engineering, 125(4), 488–496, https://doi.org/10.1115/1.1626129, 2003.
+8. Daniele, E.: Numerical and experimental investigation of low Reynolds number wind turbine airfoils under stall and post-stall conditions, PhD thesis, Università degli Studi di Napoli Federico II, http://www.fedoa.unina.it/9232/, 2013.
+9. Bak, C., et al.: Wind tunnel benchmark tests of airfoils, Journal of Physics: Conference Series, 2265(2), 022097, https://doi.org/10.1088/1742-6596/2265/2/022097, 2022.
+10. Ramanujam, G., and Özdemir, H.: Improving Airfoil Lift Prediction, 35th Wind Energy Symposium, AIAA 2017-1999, https://doi.org/10.2514/6.2017-1999, 2017.

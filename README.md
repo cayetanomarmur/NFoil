@@ -151,18 +151,27 @@ XFOIL [1] tends to predict too much lift near stall, and too little drag, on the
 
 `M.param.upgrade()`, or *Upgraded* in the interface, takes the following from the published work on RFOIL:
 
-- **Equilibrium constants.** They set the shear stress of a turbulent boundary layer in equilibrium with its pressure gradient. The values of RFOIL are used [3].
-- **Shear lag.** The turbulent shear stress needs some distance to adapt to a change in the flow. XFOIL uses a constant rate, K = 5.6. In RFOIL, K falls to 3.65 as the flow separates, so that the shear stress recovers more slowly and stall comes earlier. The formula revised by TNO is used [4]: K = 4.625 − 0.975 tanh(0.8 Hk − 4.48), where Hk is the shape factor.
-- **Drag correction.** The momentum thickness at the end of the wake is referred to the free-stream velocity before computing the drag [3].
+- **Equilibrium constants.** They set the shear stress of a turbulent boundary layer in equilibrium with its pressure gradient. With the values of RFOIL [3] this stress is about 11 % lower, so the layer separates earlier. This is the change that reduces the maximum lift most.
+- **Shear lag.** The turbulent shear stress needs some distance to adapt to a change in the flow. XFOIL uses a constant rate, K = 5.6. In RFOIL, K falls to 3.65 as the flow separates, so that the shear stress adapts more slowly and stall also comes earlier. The formula revised by TNO is used [4]: K = 4.625 − 0.975 tanh(0.8 Hk − 4.48), where Hk is the shape factor.
+- **Drag correction.** The momentum thickness at the end of the wake is referred to the free-stream velocity before computing the drag [3]. Its factor g is empirical: its authors obtained it from the measured drag of the NACA 0012 and the DU 97-W-300.
 
 | | XFOIL, and NFoil by default | RFOIL | NFoil with `upgrade()` |
 |---|---|---|---|
 | Equilibrium constants A, B | 6.7, 0.75 | 6.75, 0.83 | 6.75, 0.83 |
 | Shear lag K | 5.6 | 5.6 to 3.65 | 5.6 to 3.65 |
 | Equilibrium shear stress in the wake | x 1 | x 4 | x 1 |
-| Turbulent velocity profiles | Swafford | Schlichting | Swafford |
+| Turbulent velocity profiles | Swafford | Schlichting [3]; Drela in a recent version [4] | Swafford |
 | Drag correction, factor g | none | 0.18 | 0.45 |
-| Blade rotation | no | yes | no |
+| Blade rotation | no | optional | no |
+
+Effect of each change on the maximum lift and its angle, computed with NFoil at Re = 3·10⁶ (coordinates from Papi et al. [5]):
+
+| | DU 91-W2-250 | NACA 63₃-418 | DU 97-W-300 |
+|---|---|---|---|
+| Default model | 1.66 (15°) | 1.72 (17.5°) | 1.75 (13.5°) |
+| Only the equilibrium constants | 1.50 (13°) | 1.58 (16°) | 1.66 (12°) |
+| Only the shear lag | 1.60 (12°) | 1.65 (17.5°) | 1.73 (13°) |
+| `upgrade()`, with the drag correction | 1.46 (10°) | 1.51 (16°) | 1.65 (11.5°) |
 
 **The upgraded model is not RFOIL**, and it has not been compared with it. The stronger shear stress in the wake is available (`M.param.xctwake = 4`) but not included, because it increased the maximum lift and, with the drag correction, gave too much drag in our tests. The model is optional, and the constants were not adjusted by us.
 
@@ -171,17 +180,23 @@ XFOIL [1] tends to predict too much lift near stall, and too little drag, on the
 - **Against XFOIL 6.99**, with the same closures, 56 points on five sections 12 to 35 % thick, α up to 12°: median differences of 0.0017 in cl and 0.3 drag counts, at most 0.008 and 2.1.
 - **Against wind-tunnel data**, at Re = 3·10⁶ with a clean surface:
 
-| Section | Quantity | Measured | Default model | `upgrade()` |
-|---|---|---|---|---|
-| DU 91-W2-250 | cl,max | 1.37 | 1.64 | 1.44 |
-| | max L/D | 128 | 149 | 125 |
-| DU 97-W-300 | cl,max | 1.54 – 1.57 | 1.77 | 1.66 |
-| | max L/D | 98 | 127 | 105 |
-| NACA 63₃-418 | cl,max | 1.30 – 1.39 | 1.71 | 1.49 |
+| Section | | Zero-lift angle | Lift slope (1/deg) | cl,max | Angle of cl,max | max L/D |
+|---|---|---|---|---|---|---|
+| DU 91-W2-250 | measured | −3.2° | 0.126 | 1.37 | 9.2° | 128 |
+| | default | −3.5° | 0.134 | 1.66 | 15.0° | 148 |
+| | `upgrade()` | −3.5° | 0.134 | 1.46 | 10.0° | 125 |
+| DU 97-W-300 | measured | −2.2° | 0.128 | 1.54 – 1.57 | 12.5° | 98 |
+| | default | −2.5° | 0.139 | 1.75 | 13.5° | 125 |
+| | `upgrade()` | −2.4° | 0.140 | 1.65 | 11.5° | 103 |
+| NACA 63₃-418 | measured | – | – | 1.30 – 1.39 | – | – |
+| | default | −3.0° | 0.125 | 1.72 | 17.5° | 146 |
+| | `upgrade()` | −3.0° | 0.125 | 1.51 | 16.0° | 126 |
 
-- **Against CFD**, on the database of Papi et al. [5], sections 18 to 36 % thick at Re = 2.5 to 20·10⁶: the default model gives the same cl,max on average (± 8 %) and 10 % less drag (± 10 %) with free transition. This CFD gives a higher cl,max than the wind-tunnel data above, by 21 – 28 % on the same sections. 5200 of 5208 points converge.
+  Measured values: Timmer and van Rooij [6]; angle of maximum lift of the DU 97-W-300 from Daniele [7]; cl,max of the DU 97-W-300 and the NACA 63₃-418 from Bak et al. [8], as a range between wind tunnels. Coordinates: Papi et al. [5], with one correction explained in [MODELS.md](MODELS.md). The drag of the DU 97-W-300 is not an independent check, because it was used by the authors of the drag correction.
 
-**Limits.** Maximum lift is still overpredicted, more so with rough surfaces. `upgrade()` is not recommended above 36 % thickness. Beyond stall, the polar to ±180° is an empirical extrapolation. Vortex shedding and rotational effects are not modelled. Sources and details in [MODELS.md](MODELS.md).
+- **Against published CFD**: NFoil was run on the 21 sections of the database of Papi et al. [5], 18 to 36 % thick, at Re = 2.5 to 20·10⁶. With free transition, the default model gives on average the same cl,max (± 8 %) and stall angle (+0.4 ± 2.2°), a lift slope 5 % higher (± 4 %) and 10 % less drag (± 10 %). `upgrade()` stalls 2.3° earlier, with 11 % less cl,max. This CFD gives a higher cl,max than the wind tunnels, by 22 – 32 % on the DU 97-W-300 and the NACA 63₃-418. 5573 of 5580 points converge with the default model, and 5576 with `upgrade()`.
+
+**Limits.** The lift slope of the DU sections is 6 to 10 % too high with both models. Maximum lift is still overpredicted, more so with rough surfaces. `upgrade()` has not been compared with wind-tunnel data above 30 % thickness. Beyond stall, the polar to ±180° is an empirical extrapolation. Vortex shedding and rotational effects are not modelled. Sources and details in [MODELS.md](MODELS.md).
 
 ## References
 
@@ -190,6 +205,9 @@ XFOIL [1] tends to predict too much lift near stall, and too little drag, on the
 3. Ramanujam, G., Özdemir, H., and Hoeijmakers, H. W. M.: Improving Airfoil Drag Prediction, Journal of Aircraft, 53(6), 1844–1852, https://doi.org/10.2514/1.C033788, 2016.
 4. Turrini, M., Koodly Ravishankara, A., Fritz, E., and Boorsma, K.: Slender Longer Aerodynamic Blade Enabler (SLABE) – Final Report, TNO 2025 R12861, https://publications.tno.nl/publication/34645553/eJ5MrsFW/TNO-2025-R12861.pdf, 2026.
 5. Papi, F., Melani, P. F., and Bianchini, A.: An open database of high-fidelity, multi-Reynolds airfoil polars for wind turbine blade design, Wind Energ. Sci., 11, 1123–1145, https://doi.org/10.5194/wes-11-1123-2026, 2026. Data: https://doi.org/10.5281/zenodo.17639964
+6. Timmer, W. A., and van Rooij, R. P. J. O. M.: Summary of the Delft University Wind Turbine Dedicated Airfoils, Journal of Solar Energy Engineering, 125(4), 488–496, https://doi.org/10.1115/1.1626129, 2003.
+7. Daniele, E.: Numerical and experimental investigation of low Reynolds number wind turbine airfoils under stall and post-stall conditions, PhD thesis, Università degli Studi di Napoli Federico II, http://www.fedoa.unina.it/9232/, 2013.
+8. Bak, C., et al.: Wind tunnel benchmark tests of airfoils, Journal of Physics: Conference Series, 2265(2), 022097, https://doi.org/10.1088/1742-6596/2265/2/022097, 2022.
 
 ## Citation
 
