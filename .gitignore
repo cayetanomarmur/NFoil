@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# System
+.DS_Store
+
+# Compiled programs
+build/
+
+# Other codes: mfoil, XFOIL and the first release of NFoil
+mfoil*
+[Xx]foil*/
+v1/
+
+# Development: benchmark and tests
+benchmark*.py
+benchmark*.sh
+figs/benchmark_*
+tests/
+nfoil_logo*
+
+# Reference polars of Papi et al. (2026), https://doi.org/10.5281/zenodo.17639964
+Papi_et_al_REF/
+
+# Sources of the paper; only nfoil.pdf is published
+docs/

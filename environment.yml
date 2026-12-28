@@ -1,0 +1,17 @@
+# conda env create -f environment.yml
+# conda activate nfoil
+name: nfoil
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - scipy
+  - matplotlib
+  - numba
+  - threadpoolctl
+  - tk              # window system of the interface
+  - pip
+  - pip:
+      - customtkinter
+      - taichi      # only for the flow-field maps; delete this line if it cannot be installed

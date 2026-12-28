@@ -129,9 +129,11 @@ class TaichiFlowField:
 
     def solve(self, M_foil, alpha_deg, grid_bounds=(-0.5, 1.5, -1.0, 1.0)):
         X_np = M_foil.foil.x.T.astype(np.float32) # (N, 2)
-        G_np = M_foil.isol.gam.flatten().astype(np.float32) # (N,)
-        
         N = X_np.shape[0]
+        # vorticity on the airfoil: the velocity at the wall, from the viscous solution if there is one
+        G_np = np.asarray(M_foil.isol.gam).flatten()
+        if M_foil.oper.viscous: G_np = M_foil.isol.sgnue*M_foil.glob.U[3, :N]
+        G_np = G_np.astype(np.float32)
         
         X_ti = ti.Vector.field(2, dtype=ti.f32, shape=N)
         G_ti = ti.field(dtype=ti.f32, shape=N)
@@ -152,7 +154,7 @@ class TaichiFlowField:
             Sig_ti.from_numpy(sigma.astype(np.float32))
         
         # TE Info
-        from mfoil import TE_info
+        from nfoil import TE_info
         _, _, _, tcp_val, tdp_val = TE_info(M_foil.foil.x)
         
         Vinf = 1.0

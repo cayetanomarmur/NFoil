@@ -1,5 +1,5 @@
 #-------------------------------------------------------------------------------
-# nfoil.py: a JIT-accelerated class and methods for subsonic airfoil analysis
+# nfoil.py: a Numba-accelerated class and methods for subsonic airfoil analysis
 #
 # Original work Copyright (C) 2023 Krzysztof J. Fidkowski
 # Modified work Copyright (C) 2026 Cayetano Martínez-Muriel
@@ -25,34 +25,1508 @@
 # SOFTWARE.
 #-------------------------------------------------------------------------------
 
-import warnings
 import copy
-from collections import namedtuple
+from math import atan2, exp, log, pi, sqrt, tanh
+from types import SimpleNamespace
 
 import numpy as np
 from scipy import sparse
-from scipy.interpolate import CubicSpline, interp1d
+from scipy.integrate import trapezoid
+from scipy.interpolate import CubicSpline, PchipInterpolator, interp1d
+from scipy.linalg import lu_factor, lu_solve
+from scipy.optimize import fsolve
 import matplotlib.pyplot as plt
 from matplotlib import gridspec
-from numba import njit, prange
+from numba import njit
 
-warnings.filterwarnings('ignore', category=sparse.SparseEfficiencyWarning)
+# The systems solved here are small: BLAS threads only slow them down
+try:
+    from threadpoolctl import ThreadpoolController
+    _blas = ThreadpoolController()
+    def blas_limit(): return _blas.limit(limits=1, user_api='blas')
+except ImportError:
+    from contextlib import nullcontext as blas_limit
 
-BL_Param = namedtuple('BL_Param', [
-    'wake', 'turb', 'simi', 'Minf', 'Vinf', 'muinf', 'mu0', 'rho0', 'H0',
-    'Tsrat', 'gam', 'KTb', 'KTl', 'cps', 'SlagK', 'Dlr', 'Cuq',
-    'ncrit', 'CtauC', 'CtauE', 'GA', 'GB', 'GC'
-])
 
-def make_bl_param(param):
-    return BL_Param(
-        bool(param.wake), bool(param.turb), bool(param.simi), float(param.Minf), float(param.Vinf),
-        float(param.muinf), float(param.mu0), float(param.rho0), float(param.H0), float(param.Tsrat),
-        float(param.gam), float(param.KTb), float(param.KTl), float(param.cps), float(param.SlagK),
-        float(param.Dlr), float(param.Cuq), float(param.ncrit), float(param.CtauC), float(param.CtauE),
-        float(param.GA), float(param.GB), float(param.GC)
-    )
+#===============================================================================
+# KERNELS: compiled, allocation-free functions
+#
+#   closures    : blvar, amp_rate          (boundary-layer correlations)
+#   residuals   : bldif, transition, assemble
+#   marching    : march                    (direct/inverse start-up, mixed-mode sweep)
+#   coupling    : eliminate                (BL elimination -> N x N dense system)
+#   panels      : inviscid influence coefficients
+#
+# The boundary-layer correlations are those of mfoil/NFoil (P[BLM]=0) or, where
+# the two differ, those of XFOIL 6.99 (P[BLM]=1).
+#
+# State vector at a node: U = [theta, delta*, sa, ue], where sa is the
+# amplification factor n (laminar) or sqrt(ctau) (turbulent).
+#===============================================================================
 
+OPTS = dict(cache=True, nogil=True, error_model='numpy', fastmath={'contract', 'nsz', 'arcp'})
+jit = njit(**OPTS)
+# The largest kernels have their argument types fixed.  Otherwise Numba compiles them again for each
+# combination of constant True, False or integer arguments, which doubles the compilation time
+_v, _m = 'f8[::1]', 'f8[:,::1]'
+
+# parameter vector indices
+VINF, MU0, RHO0, H0, TSRAT, GAM, KTL, MINF, SLAGK, DLR, CUQ, NCRIT, CTAUC, CTAUE, \
+    GA, GB, GC, BLM, KLM, XCT = range(20)
+NP = 20
+
+# secondary-variable indices (rows of V); columns are value, d/dth, d/dds, d/dsa, d/due
+HK, RET, HS, CF, CDI, US, CTEQ, DE, M2, HSS, H, UK = range(12)
+NV = 12
+
+LN10 = 2.302585092994046
+HKW = 1.00005   # lower limit of Hk in the wake
+
+
+# ============ CLOSURES ==============
+
+@jit
+def cf_lam(Hk, Ret):
+    if Hk < 5.5:
+        t = (5.5-Hk)**3/(Hk+1)
+        n = .0727*t - .07
+        n_Hk = -.0727*(3*(5.5-Hk)**2/(Hk+1) + t/(Hk+1))
+    else:
+        t = 1-1./(Hk-4.5)
+        n = .015*t*t - .07
+        n_Hk = .03*t/(Hk-4.5)**2
+    cf = n/Ret
+    return cf, n_Hk/Ret, -cf/Ret
+
+
+@jit
+def cf_turb(Hk, Ret, Ms, gam, blm):
+    # Coles skin friction; returns cf and d/dHk, d/dRet, d/dM2
+    g = 0.5*(gam-1)
+    Fc = sqrt(1+g*Ms); Fc_M = 0.5*g/Fc
+    aa = -1.33*Hk; aa_Hk = -1.33
+    if blm == 1.:
+        if aa < -20.: aa, aa_Hk = -20., 0.
+    elif aa < -17.:
+        e = 3*exp((aa+17.)/3.)
+        aa = -20.+e; aa_Hk *= e/3.
+    bb = log(Ret/Fc); bb_R = 1/Ret; bb_M = -Fc_M/Fc
+    if bb < 3.: bb, bb_R, bb_M = 3., 0., 0.
+    bl = bb/LN10; cc = -1.74-0.31*Hk
+    th = tanh(4.0-Hk/0.875)
+    c0 = 0.3*exp(aa)*bl**cc
+    cf = (c0 + 1.1e-4*(th-1))/Fc
+    cf_Hk = (c0*(aa_Hk - 0.31*log(bl)) - 1.1e-4*(1-th*th)/0.875)/Fc
+    t = c0*cc/bb/Fc
+    return cf, cf_Hk, t*bb_R, t*bb_M - cf/Fc*Fc_M
+
+
+@jit
+def Hs_lam(Hk):
+    a = Hk-4.35
+    if Hk < 4.35:
+        n = 0.0111*a**2 - 0.0278*a**3
+        Hs = n/(Hk+1) + 1.528 - 0.0002*(a*Hk)**2
+        Hs_Hk = (0.0222*a - 0.0834*a**2)/(Hk+1) - n/(Hk+1)**2 - 0.0004*a*Hk*(Hk+a)
+    else:
+        Hs = 0.015*a**2/Hk + 1.528
+        Hs_Hk = 0.03*a/Hk - 0.015*a**2/Hk**2
+    return Hs, Hs_Hk
+
+
+@jit
+def Hs_turb(Hk, Ret, Ms):
+    Hsmin, dHsinf = 1.5, 0.015
+    if Ret > 400.: Ho, Ho_R = 3.+400./Ret, -400./Ret**2
+    else: Ho, Ho_R = 4., 0.
+    if Ret > 200.: Rb, Rb_R = Ret, 1.
+    else: Rb, Rb_R = 200., 0.
+    if Hk < Ho:
+        Hr = (Ho-Hk)/(Ho-1); Hr_Hk = -1/(Ho-1); Hr_R = (1-Hr)/(Ho-1)*Ho_R
+        c = 2-Hsmin-4./Rb; f = 1.5/(Hk+0.5)
+        Hs = c*Hr**2*f + Hsmin + 4./Rb
+        Hs_Hk = -c*Hr**2*f/(Hk+0.5) + 2*c*Hr*f*Hr_Hk
+        Hs_R = 2*c*Hr*f*Hr_R + (Hr**2*f-1)*4./Rb**2*Rb_R
+    else:
+        lr = log(Rb); lr_R = Rb_R/Rb
+        d = Hk-Ho; a = d+4./lr; a_R = -Ho_R-4./lr**2*lr_R
+        b = 0.007*lr/a**2 + dHsinf/Hk
+        b_Hk = -0.014*lr/a**3 - dHsinf/Hk**2
+        b_R = 0.007*lr_R/a**2 - 0.014*lr/a**3*a_R
+        Hs = Hsmin + 4./Rb + d*d*b
+        Hs_Hk = 2*d*b + d*d*b_Hk
+        Hs_R = -4./Rb**2*Rb_R - 2*d*b*Ho_R + d*d*b_R
+    den = 1+0.014*Ms
+    Hs = (Hs+0.028*Ms)/den
+    return Hs, Hs_Hk/den, Hs_R/den, (0.028-0.014*Hs)/den
+
+
+@jit
+def cDi_lam(Hk, Ret):
+    if Hk < 4.:
+        t = (4.-Hk)**4.5
+        n = .00205*t*(4.-Hk) + .207; n_Hk = -.00205*5.5*t
+    else:
+        a = Hk-4.; d = 1+.02*a*a
+        n = -.0016*a*a/d + .207; n_Hk = -.0032*a/(d*d)
+    c = n/Ret
+    return c, n_Hk/Ret, -c/Ret
+
+
+@njit(f'none({_m},f8,f8,f8,b1,{_v})', **OPTS)
+def kinematics(V, th, ds, ue, wake, P):
+    # sets uk, M2, H, Hk, Ret rows of V.  ds excludes the wake gap
+    for r in (UK, M2, H, HK, RET):
+        for k in range(5): V[r, k] = 0.
+    Vinf = P[VINF]
+    h = ds/th
+    V[H, 0] = h; V[H, 1] = -h/th; V[H, 2] = 1/th
+    if P[MINF] > 0.:
+        l = P[KTL]; g1 = P[GAM]-1
+        den = 1-l*(ue/Vinf)**2; den_u = -2*l*ue/Vinf**2
+        uk = ue*(1-l)/den; uk_u = (1-l)/den - uk/den*den_u
+        c2 = g1*(P[H0]-0.5*uk*uk)
+        Ms = uk*uk/c2; Ms_u = (2*uk/c2 + Ms/c2*g1*uk)*uk_u
+        dk = 1+0.113*Ms
+        Hk = (h-0.29*Ms)/dk; Hk_H = 1/dk
+        V[HK, 4] = (-0.29-0.113*Hk)/dk*Ms_u
+        Tr = 1-0.5*uk*uk/P[H0]; Tr_u = -uk/P[H0]*uk_u
+        Ts = P[TSRAT]
+        f = Tr**1.5*(1+Ts)/(Tr+Ts); f_u = (1.5*f/Tr-f/(Tr+Ts))*Tr_u
+        dr = 1+0.5*g1*Ms
+        rho = P[RHO0]/dr**(1/g1); rho_u = -rho/dr*0.5*Ms_u
+        mu = P[MU0]*f
+        Ret = rho*uk*th/mu
+        V[RET, 1] = rho*uk/mu
+        V[RET, 4] = Ret*(rho_u/rho + uk_u/uk - f_u/f)
+    else:
+        uk, uk_u, Ms, Ms_u, Hk, Hk_H = ue, 1., 0., 0., h, 1.
+        Ret = P[RHO0]*th*ue/P[MU0]
+        V[RET, 1] = P[RHO0]*ue/P[MU0]; V[RET, 4] = P[RHO0]*th/P[MU0]
+    V[UK, 0] = uk; V[UK, 4] = uk_u
+    V[M2, 0] = Ms; V[M2, 4] = Ms_u
+    V[HK, 0] = Hk; V[HK, 1] = -Hk_H*h/th; V[HK, 2] = Hk_H/th
+    V[RET, 0] = Ret
+
+
+@njit(f'none({_m},f8,f8,f8,f8,b1,b1,{_v})', **OPTS)
+def blvar(V, th, ds, sa, ue, turb, wake, P):
+    # all secondary variables and their derivatives at a node
+    kinematics(V, th, ds, ue, wake, P)
+    Hkmin = HKW if wake else 1.05
+    if V[HK, 0] < Hkmin: V[HK, 0] = Hkmin
+    Hk, Ret, Ms, h = V[HK, 0], V[RET, 0], V[M2, 0], V[H, 0]
+    blm = P[BLM]
+
+    if turb: Hs, Hs_Hk, Hs_R, Hs_M = Hs_turb(Hk, Ret, Ms)
+    else:
+        Hs, Hs_Hk = Hs_lam(Hk); Hs_R = Hs_M = 0.
+    V[HS, 0] = Hs
+    n = 0.064/(Hk-0.8)+0.251
+    V[HSS, 0] = Ms*n; Hss_Hk = -0.064*Ms/(Hk-0.8)**2
+    for k in range(1, 5):
+        V[HS, k] = Hs_Hk*V[HK, k] + Hs_R*V[RET, k] + Hs_M*V[M2, k]
+        V[HSS, k] = Hss_Hk*V[HK, k] + n*V[M2, k]
+
+    if not turb:
+        cf, cf_Hk, cf_R = cf_lam(Hk, Ret)
+        cd, cd_Hk, cd_R = cDi_lam(Hk, Ret)
+        V[CF, 0] = cf; V[CDI, 0] = cd
+        for k in range(1, 5):
+            V[CF, k] = cf_Hk*V[HK, k] + cf_R*V[RET, k]
+            V[CDI, k] = cd_Hk*V[HK, k] + cd_R*V[RET, k]
+        return
+
+    # slip velocity
+    bi = 1/P[GB]
+    t = 1-bi*(Hk-1)/h
+    Us = 0.5*Hs*t
+    a = 0.5*t; b = -0.5*Hs*bi/h; c = 0.5*Hs*bi*(Hk-1)/h**2
+    for k in range(1, 5): V[US, k] = a*V[HS, k] + b*V[HK, k] + c*V[H, k]
+    lim = 0.99995 if wake else 0.95
+    if (not wake) and Us > 0.95:
+        Us = 0.98
+        for k in range(1, 5): V[US, k] = 0.
+    elif wake and blm == 1. and Us > 0.99995:
+        Us = 0.99995
+        for k in range(1, 5): V[US, k] = 0.
+    V[US, 0] = Us
+
+    # equilibrium shear stress
+    if wake: Hkc, Hkc_Hk, Hkc_R = Hk-1, 1., 0.
+    else:
+        Hkc, Hkc_Hk, Hkc_R = Hk-1-P[GC]/Ret, 1., P[GC]/Ret**2
+        if Hkc < 0.01: Hkc, Hkc_Hk, Hkc_R = 0.01, 0., 0.
+    CC = 0.5/(P[GA]**2*P[GB])
+    ce = sqrt(CC*Hs*(Hk-1)*Hkc**2/((1-Us)*h*Hk**2))
+    V[CTEQ, 0] = ce
+    q = 0.5*ce
+    a = q/Hs; b = q/(1-Us); c = -q/h
+    d = q*(1/(Hk-1) + 2*Hkc_Hk/Hkc - 2/Hk); e = q*2*Hkc_R/Hkc
+    for k in range(1, 5):
+        V[CTEQ, k] = a*V[HS, k] + b*V[US, k] + c*V[H, k] + d*V[HK, k] + e*V[RET, k]
+    if wake and P[XCT] != 1.:   # larger equilibrium shear stress in the wake
+        for k in range(5): V[CTEQ, k] *= sqrt(P[XCT])
+
+    # skin friction
+    if wake:
+        for k in range(5): V[CF, k] = 0.; V[CDI, k] = 0.
+    else:
+        cf, cf_Hk, cf_R, cf_M = cf_turb(Hk, Ret, Ms, P[GAM], blm)
+        # wall dissipation
+        lr = log(Ret); Hm = 2.1/lr; Hm_R = -2.1/lr**2/Ret
+        z = tanh((Hk-1)/Hm); fac = 0.5+0.5*z; dz = 0.5*(1-z*z)
+        fac_Hk = dz/Hm; fac_R = -dz*(Hk-1)/Hm**2*Hm_R
+        cd = cf*Us/Hs*fac
+        a = Us/Hs*fac; b = cf/Hs*fac; c = -cd/Hs; d = cf*Us/Hs
+        V[CDI, 0] = cd; V[CF, 0] = cf
+        for k in range(1, 5):
+            V[CF, k] = cf_Hk*V[HK, k] + cf_R*V[RET, k] + cf_M*V[M2, k]
+            V[CDI, k] = a*V[CF, k] + b*V[US, k] + c*V[HS, k] + d*(fac_Hk*V[HK, k]+fac_R*V[RET, k])
+        if blm == 1.:  # XFOIL: laminar cf is a lower bound for the turbulent one
+            cl, cl_Hk, cl_R = cf_lam(Hk, Ret)
+            if cl > cf:
+                V[CF, 0] = cl
+                for k in range(1, 5): V[CF, k] = cl_Hk*V[HK, k] + cl_R*V[RET, k]
+
+    # outer-layer and laminar-stress dissipation
+    w = 0.995-Us
+    d1 = sa*sa*w*2/Hs; d2 = 0.3*w*w/(Hs*Ret)
+    V[CDI, 0] += d1+d2
+    a = -2*sa*sa/Hs - 0.6*w/(Hs*Ret); b = -(d1+d2)/Hs; c = -d2/Ret
+    for k in range(1, 5): V[CDI, k] += a*V[US, k] + b*V[HS, k] + c*V[RET, k]
+    V[CDI, 3] += 4*sa*w/Hs
+    if wake:
+        Hl, Hl_Hk = Hs_lam(Hk)
+        r = 1-1/Hk; nu = 2.2*r*r/Hk
+        nu_Hk = 2.2*(2*r/Hk**3 - r*r/Hk**2)
+        cl = nu/(Hl*Ret); cl_Hk = nu_Hk/(Hl*Ret)-cl/Hl*Hl_Hk; cl_R = -cl/Ret
+    else:
+        cl, cl_Hk, cl_R = cDi_lam(Hk, Ret)
+    if cl > V[CDI, 0]:
+        V[CDI, 0] = cl
+        for k in range(1, 5): V[CDI, k] = cl_Hk*V[HK, k]+cl_R*V[RET, k]
+    if wake:
+        for k in range(5): V[CDI, k] *= 2.
+
+    # thickness measure
+    aa = 3.15+1.72/(Hk-1); de = th*aa+ds
+    if de > 12.*th:
+        V[DE, 0] = 12.*th; V[DE, 1] = 12.; V[DE, 2] = V[DE, 3] = V[DE, 4] = 0.
+    else:
+        V[DE, 0] = de; b = -1.72*th/(Hk-1)**2
+        for k in range(1, 5): V[DE, k] = b*V[HK, k]
+        V[DE, 1] += aa; V[DE, 2] += 1.
+
+
+@jit
+def damp_env(Hk, Ret, th, blm):
+    # envelope amplification rate; returns value, d/dHk, d/dRet, d/dth
+    h = 1/(Hk-1); h_Hk = -h*h
+    aa = 2.492*h**0.43
+    bb = tanh(14*h-9.24)
+    lrc = aa+0.7*(bb+1); lrc_h = 0.43*aa/h + 0.7*14*(1-bb*bb)
+    dl = 0.08 if blm == 1. else 0.1
+    lr = log(Ret)/LN10
+    if lr < lrc-dl: return 0., 0., 0., 0.
+    rn = (lr-(lrc-dl))/(2*dl)
+    if rn >= 1.: rf, rf_h, rf_R = 1., 0., 0.
+    else:
+        rf = rn*rn*(3-2*rn); d = 6*rn*(1-rn)/(2*dl)
+        rf_h = -d*lrc_h; rf_R = d/(LN10*Ret)
+    ar = 3.87*h-2.52; ex = exp(-ar*ar)
+    da = 0.028*(Hk-1)-0.0345*ex
+    da_Hk = 0.028+0.0345*ex*2*ar*3.87*h_Hk
+    af = -0.05+2.7*h-5.5*h*h+3*h**3; af_h = 2.7-11*h+9*h*h
+    if blm != 1.:
+        e = 0.1*exp(-20*h); af += e; af_h -= 20*e
+    v = rf*af*da/th
+    return v, ((rf_h*af+rf*af_h)*h_Hk*da + rf*af*da_Hk)/th, rf_R*af*da/th, -v/th
+
+
+@jit
+def amp_rate(Hk1, R1, t1, n1, Hk2, R2, t2, n2, P):
+    # average amplification rate over an interval and its derivatives:
+    # (value, [Hk1,R1,t1,n1], [Hk2,R2,t2,n2])
+    nc, blm = P[NCRIT], P[BLM]
+    a, a_H, a_R, a_t = damp_env(Hk1 if Hk1 > 1.05 else 1.05, R1, t1, blm)
+    b, b_H, b_R, b_t = damp_env(Hk2 if Hk2 > 1.05 else 1.05, R2, t2, blm)
+    if blm == 1.:
+        s = sqrt(0.5*(a*a+b*b))
+        wa, wb = (0.5*a/s, 0.5*b/s) if s > 0 else (0., 0.)
+        g = 20*(nc-0.5*(n1+n2)); g_n = 0.
+        if g > 20.: g = 20.     # (derivative is kept, as in XFOIL; negligible)
+        if g <= 0.: e, e_n = 1., 0.
+        else: e = exp(-g); e_n = 10*e
+        q = 0.002/(t1+t2)
+        return (s+e*q, wa*a_H, wa*a_R, wa*a_t-e*q/(t1+t2), e_n*q,
+                wb*b_H, wb*b_R, wb*b_t-e*q/(t1+t2), e_n*q)
+    x1 = tanh(5*(n1-nc)); x2 = tanh(5*(n2-nc))
+    e1 = 0.001*(1+x1)/t1; e2 = 0.001*(1+x2)/t2
+    return (0.5*(a+b+e1+e2), 0.5*a_H, 0.5*a_R, 0.5*(a_t-e1/t1), 0.0025*(1-x1*x1)/t1,
+            0.5*b_H, 0.5*b_R, 0.5*(b_t-e2/t2), 0.0025*(1-x2*x2)/t2)
+
+
+@jit
+def shear_lag(Hk, P):
+    # shear lag constant K and dK/dHk.  Constant in XFOIL; RFOIL reduces it from 5.6 to about
+    # 3.65 as the flow separates, so that the shear stress responds more slowly
+    if P[KLM] == 1.: a, b, c, d = 4.65, 0.95, 0.275, 3.5        # original RFOIL
+    elif P[KLM] == 2.: a, b, c, d = 4.625, 0.975, 0.8, 4.48     # RFOIL, TNO 2025 R12861
+    elif P[KLM] == 3.: a, b, c, d = 4.65, 0.95, 0.5, 1.75       # QFoil (QBlade)
+    else: return P[SLAGK], 0.
+    t = tanh(c*Hk-d)
+    return a-b*t, -b*c*(1-t*t)
+
+
+# ============ RESIDUALS ==============
+
+@njit(f'none({_v},{_m},{_m},{_m},{_m},{_m},{_v},{_v},f8,f8,f8,f8,b1,b1,b1,{_v},{_m})', **OPTS)
+def bldif(R, A1, A2, Rx, V1, V2, U1, U2, x1, x2, g1, g2, turb, wake, simi, P, W):
+    # residuals (momentum, shape, amplification/lag) over an interval.
+    # A1,A2 : 3x4 Jacobians wrt U1, U2;  Rx : 3x2 Jacobian wrt x1, x2
+    # U = [th, ds, sa, ue], with ds excluding the wake gap g.  W : work array
+    th1, th2 = U1[0], U2[0]
+    Hk1, Hk2 = V1[HK, 0], V2[HK, 0]
+    # upwinding weight
+    C = (1. if wake else 5.)/Hk2**2
+    la = log(abs((Hk2-1)/(Hk1-1))); ls = la*la
+    if ls > 15.: ls, dl = 15., 0.
+    else: dl = 2*la
+    ex = 0.5*exp(-ls*C)
+    upw = 1-ex
+    upw1 = -ex*C*dl/(Hk1-1)             # d/dHk1
+    upw2 = ex*(C*dl/(Hk2-1) - 2*ls*C/Hk2)   # d/dHk2
+    um = 1-upw
+
+    Hs1, Hs2 = V1[HS, 0], V2[HS, 0]
+    uk1, uk2 = V1[UK, 0], V2[UK, 0]
+    if simi:
+        thlog, hslog, uelog, xlog, dd = 0., 0., 1., 1., 0.
+        dx = 0.5*(x1+x2); dx1 = dx2 = 0.5
+    else:
+        thlog, hslog, uelog, xlog, dd = log(th2/th1), log(Hs2/Hs1), log(uk2/uk1), log(x2/x1), 1.
+        dx = x2-x1; dx1 = -1.; dx2 = 1.
+    ha = 0.5*(V1[H, 0]+V2[H, 0]); hw1 = g1/th1; hw2 = g2/th2; hw = 0.5*(hw1+hw2)
+    ma = 0.5*(V1[M2, 0]+V2[M2, 0])
+
+    # midpoint skin friction
+    if wake: cfm = 0.; m1 = m2 = 0.
+    else:
+        if P[BLM] == 1.:   # closure at averaged Hk, Ret, M2
+            Hka, Ra, Ma = 0.5*(Hk1+Hk2), 0.5*(V1[RET, 0]+V2[RET, 0]), ma
+            c, c_H, c_R = cf_lam(Hka, Ra); c_M = 0.
+            if turb:
+                ct, ct_H, ct_R, ct_M = cf_turb(Hka, Ra, Ma, P[GAM], 1.)
+                if ct >= c: c, c_H, c_R, c_M = ct, ct_H, ct_R, ct_M
+            cfm = c
+            for k in range(4):
+                W[HS, k+1] = 0.5*(c_H*V1[HK, k+1]+c_R*V1[RET, k+1]+c_M*V1[M2, k+1])
+                W[CF, k+1] = 0.5*(c_H*V2[HK, k+1]+c_R*V2[RET, k+1]+c_M*V2[M2, k+1])
+        else:              # closure at the averaged state
+            kinematics(W, 0.5*(th1+th2), 0.5*(U1[1]+U2[1]), 0.5*(U1[3]+U2[3]), wake, P)
+            Hka = max(W[HK, 0], 1.05)
+            if turb: cfm, c_H, c_R, c_M = cf_turb(Hka, W[RET, 0], W[M2, 0], P[GAM], 0.)
+            else:
+                cfm, c_H, c_R = cf_lam(Hka, W[RET, 0]); c_M = 0.
+            for k in range(1, 5):
+                W[CF, k] = 0.5*(c_H*W[HK, k]+c_R*W[RET, k]+c_M*W[M2, k])
+                W[HS, k] = W[CF, k]
+    xa = 0.5*(x1+x2); ta = 0.5*(th1+th2)
+    cf1, cf2 = V1[CF, 0], V2[CF, 0]
+    r1, r2, ra = x1/th1, x2/th2, xa/ta
+    cfx = 0.5*cfm*ra + 0.25*(cf1*r1+cf2*r2)
+
+    # momentum
+    b = 2+ha+hw-ma
+    R[0] = thlog + b*uelog - 0.5*xlog*cfx
+    z = -0.5*xlog
+    for k in range(4):
+        A1[0, k] = 0.5*uelog*(V1[H, k+1]-V1[M2, k+1]) + 0.25*z*r1*V1[CF, k+1]
+        A2[0, k] = 0.5*uelog*(V2[H, k+1]-V2[M2, k+1]) + 0.25*z*r2*V2[CF, k+1]
+        if not wake:
+            A1[0, k] += 0.5*z*ra*W[HS, k+1]
+            A2[0, k] += 0.5*z*ra*W[CF, k+1]
+    c = -0.25*z*cfm*ra/ta
+    A1[0, 0] += -dd/th1 - 0.25*z*cf1*r1/th1 + c - 0.5*uelog*hw1/th1
+    A2[0, 0] += dd/th2 - 0.25*z*cf2*r2/th2 + c - 0.5*uelog*hw2/th2
+    A1[0, 3] -= dd*b*V1[UK, 4]/uk1
+    A2[0, 3] += dd*b*V2[UK, 4]/uk2
+    Rx[0, 0] = dd*0.5*cfx/x1 + z*0.25*(cf1/th1+cfm/ta)
+    Rx[0, 1] = -dd*0.5*cfx/x2 + z*0.25*(cf2/th2+cfm/ta)
+
+    # shape parameter
+    di1, di2 = V1[CDI, 0], V2[CDI, 0]
+    q1, q2 = (0.5*cf1-di1)*r1, (0.5*cf2-di2)*r2
+    hsa = 0.5*(Hs1+Hs2); hca = 0.5*(V1[HSS, 0]+V2[HSS, 0])
+    b = 2*hca/hsa+1-ha-hw
+    q = um*q1+upw*q2
+    R[1] = hslog + b*uelog + xlog*q
+    zu = xlog*(q2-q1); zh = -hca*uelog/hsa**2; zc = uelog/hsa
+    for k in range(4):
+        A1[1, k] = ((zh-dd/Hs1)*V1[HS, k+1] + zc*V1[HSS, k+1] - 0.5*uelog*V1[H, k+1]
+                    + zu*upw1*V1[HK, k+1] + xlog*um*r1*(0.5*V1[CF, k+1]-V1[CDI, k+1]))
+        A2[1, k] = ((zh+dd/Hs2)*V2[HS, k+1] + zc*V2[HSS, k+1] - 0.5*uelog*V2[H, k+1]
+                    + zu*upw2*V2[HK, k+1] + xlog*upw*r2*(0.5*V2[CF, k+1]-V2[CDI, k+1]))
+    A1[1, 0] += -xlog*um*q1/th1 + 0.5*uelog*hw1/th1
+    A2[1, 0] += -xlog*upw*q2/th2 + 0.5*uelog*hw2/th2
+    A1[1, 3] -= dd*b*V1[UK, 4]/uk1
+    A2[1, 3] += dd*b*V2[UK, 4]/uk2
+    Rx[1, 0] = -dd*q/x1 + xlog*um*q1/x1
+    Rx[1, 1] = dd*q/x2 + xlog*upw*q2/x2
+
+    # amplification or shear lag
+    if simi:
+        R[2] = U1[2]+U2[2]
+        for k in range(4): A1[2, k] = 0.; A2[2, k] = 0.
+        A1[2, 2] = A2[2, 2] = 1.
+        Rx[2, 0] = Rx[2, 1] = 0.
+    elif not turb:
+        a, a1, b1, c1, d1, a2, b2, c2, d2 = amp_rate(Hk1, V1[RET, 0], th1, U1[2],
+                                                    Hk2, V2[RET, 0], th2, U2[2], P)
+        R[2] = U2[2]-U1[2]-a*dx
+        for k in range(4):
+            A1[2, k] = -dx*(a1*V1[HK, k+1]+b1*V1[RET, k+1])
+            A2[2, k] = -dx*(a2*V2[HK, k+1]+b2*V2[RET, k+1])
+        A1[2, 0] -= dx*c1; A2[2, 0] -= dx*c2
+        A1[2, 2] = -1-dx*d1; A2[2, 2] = 1-dx*d2
+        Rx[2, 0] = a; Rx[2, 1] = -a
+    else:
+        s1, s2 = U1[2], U2[2]
+        sl = log(s2/s1); s = um*s1+upw*s2
+        ce1, ce2 = V1[CTEQ, 0], V2[CTEQ, 0]; ce = um*ce1+upw*ce2
+        cf = um*cf1+upw*cf2; Hk = um*Hk1+upw*Hk2
+        Us = 0.5*(V1[US, 0]+V2[US, 0]); Ra = 0.5*(V1[RET, 0]+V2[RET, 0])
+        de = 0.5*(V1[DE, 0]+V2[DE, 0]); da = 0.5*(U1[1]+U2[1])
+        ald = P[DLR] if wake else 1.
+        if wake: hc, hc_H, hc_R = Hk-1, 1., 0.
+        else:
+            hc, hc_H, hc_R = Hk-1-P[GC]/Ra, 1., P[GC]/Ra**2
+            if hc < 0.01: hc, hc_H, hc_R = 0.01, 0., 0.
+        f = P[GA]*ald*Hk
+        hr = hc/f; hr_H = hc_H/f-hr/Hk; hr_R = hc_R/f
+        gd = 1/(P[GB]*da)
+        uq = (0.5*cf-hr*hr)*gd
+        Kl, Kl_H = shear_lag(Hk, P)
+        Cl = Kl*(1.333 if P[BLM] == 1. else 1/P[GB])/(1+Us)
+        e = Cl*(ce-ald*s); t = 2*de
+        R[2] = e*dx - t*sl + t*P[CUQ]*(uq*dx-uelog)
+        zq = t*P[CUQ]*dx
+        zcf = zq*0.5*gd; zhk = -2*zq*hr*hr_H*gd + e*dx*Kl_H/Kl; zr = -zq*hr*hr_R*gd; zd = -0.5*zq*uq/da
+        zce = Cl*dx; zs = -zce*ald; zus = -0.5*e*dx/(1+Us)
+        zde = P[CUQ]*(uq*dx-uelog)-sl
+        zu = zce*(ce2-ce1)+zs*(s2-s1)+zcf*(cf2-cf1)+zhk*(Hk2-Hk1)
+        for k in range(4):
+            A1[2, k] = ((zu*upw1+um*zhk)*V1[HK, k+1] + zde*V1[DE, k+1] + zus*V1[US, k+1]
+                        + um*(zce*V1[CTEQ, k+1]+zcf*V1[CF, k+1]) + zr*V1[RET, k+1])
+            A2[2, k] = ((zu*upw2+upw*zhk)*V2[HK, k+1] + zde*V2[DE, k+1] + zus*V2[US, k+1]
+                        + upw*(zce*V2[CTEQ, k+1]+zcf*V2[CF, k+1]) + zr*V2[RET, k+1])
+        A1[2, 1] += zd; A2[2, 1] += zd
+        A1[2, 2] += um*zs+t/s1; A2[2, 2] += upw*zs-t/s2
+        A1[2, 3] += t*P[CUQ]*V1[UK, 4]/uk1; A2[2, 3] -= t*P[CUQ]*V2[UK, 4]/uk2
+        ex = e+t*P[CUQ]*uq
+        Rx[2, 0] = ex*dx1; Rx[2, 1] = ex*dx2
+
+
+@jit
+def ctau_init(V, P):
+    # sqrt(ctau) just after transition, from turbulent secondary variables
+    # returns value and d/dHk contribution factor: ct_U = c*cteq_U + f*Hk_U
+    Hk = V[HK, 0]
+    c = P[CTAUC]*exp(-P[CTAUE]/(Hk-1))
+    return c*V[CTEQ, 0], c, c*P[CTAUE]/(Hk-1)**2*V[CTEQ, 0]
+
+
+@jit
+def interval_amp(V1, U1, V2, U2, dx, P):
+    # solves the implicit amplification equation for n at the end of an interval.
+    # Returns (n2, tran); tran is True if n reaches ncrit inside the interval.
+    nc = P[NCRIT]; n1 = U1[2]
+    if n1 >= nc: return nc, True
+    f = nc-n1-dx*amp_rate(V1[HK, 0], V1[RET, 0], U1[0], n1, V2[HK, 0], V2[RET, 0], U2[0], nc, P)[0]
+    if f <= 0.: return nc, True
+    lo, hi = n1, nc
+    n = n1
+    for it in range(60):
+        r = amp_rate(V1[HK, 0], V1[RET, 0], U1[0], n1, V2[HK, 0], V2[RET, 0], U2[0], n, P)
+        f = n-n1-dx*r[0]; fn = 1-dx*r[8]
+        if f > 0: hi = n
+        else: lo = n
+        if abs(f) < 1e-13*(1+abs(n)): break
+        nn = n-f/fn if fn != 0. else 0.5*(lo+hi)
+        if not (nn >= lo and nn <= hi): nn = 0.5*(lo+hi)
+        if hi-lo < 1e-14: break
+        n = nn
+    return n, False
+
+
+@jit
+def amp_gap(w, V1, U1, U2, Ut, Vl, dx, P):
+    # ncrit - n at a fraction w of the interval, and its derivative w.r.t. w
+    nc = P[NCRIT]
+    for k in (0, 1, 3): Ut[k] = (1-w)*U1[k]+w*U2[k]
+    kinematics(Vl, Ut[0], Ut[1], Ut[3], False, P)
+    r = amp_rate(V1[HK, 0], V1[RET, 0], U1[0], U1[2], Vl[HK, 0], Vl[RET, 0], Ut[0], nc, P)
+    s = 0.
+    for k in (0, 1, 3):
+        g = r[5]*Vl[HK, k+1]+r[6]*Vl[RET, k+1]
+        if k == 0: g += r[7]
+        s += g*(U2[k]-U1[k])
+    return nc-U1[2]-w*dx*r[0], -dx*r[0]-w*dx*s
+
+
+@jit
+def first_crossing(V1, U1, U2, Ut, Vl, dx, P):
+    # fraction of the interval at which the amplification first reaches ncrit; -1 if never.
+    # If the downstream state is turbulent the discrete equation can have several roots;
+    # always taking the first one keeps the transition location continuous.
+    if U1[2] >= P[NCRIT]: return 0.
+    n = 24; lo = 0.; hi = -1.
+    for i in range(1, n+1):
+        f, _ = amp_gap(i/n, V1, U1, U2, Ut, Vl, dx, P)
+        if f <= 0.: hi = i/n; break
+        lo = i/n
+    if hi < 0.: return -1.
+    w = 0.5*(lo+hi)
+    for it in range(60):
+        f, fw = amp_gap(w, V1, U1, U2, Ut, Vl, dx, P)
+        if f > 0: lo = w
+        else: hi = w
+        if abs(f) < 1e-14*P[NCRIT] or hi-lo < 1e-15: break
+        wn = w-f/fw if fw != 0. else 0.5*(lo+hi)
+        if not (wn > lo and wn < hi): wn = 0.5*(lo+hi)
+        w = wn
+    return w
+
+
+@jit
+def transition(R, A1, A2, Rx, V1, V2, U1, U2, x1, x2, xt, P, WK):
+    # Equations over the interval that contains transition, with the transition
+    # location xt as an additional unknown.
+    #   R  : [momentum, shape, lag, ncrit - n(xt)]
+    #   A1 : 4x4 d/dU1;  A2 : 4x5 d/d(U2, xt);  Rx : 4x2 d/d(x1, x2)
+    # V1: laminar, V2: turbulent secondary variables.  WK: (6, NV, 5) work array
+    # Keeping xt (instead of eliminating it) avoids the singularity where the
+    # amplification equation, taken alone, has a double root in xt.
+    Vl, Vt, W = WK[0], WK[1], WK[2]
+    Ut, Utt = WK[4, 0], WK[4, 1]
+    Rt = WK[4, 2]
+    B1, B2, Bx = WK[4, 3:6], WK[4, 6:9], WK[4, 9:12]
+    gt, dt = WK[5, 0], WK[5, 1]
+    dx = x2-x1; nc = P[NCRIT]
+    w = (xt-x1)/dx; v = 1-w
+    for k in (0, 1, 3): Ut[k] = v*U1[k]+w*U2[k]; dt[k] = (U2[k]-U1[k])/dx
+    Ut[2] = nc; dt[2] = 0.
+    blvar(Vl, Ut[0], Ut[1], nc, Ut[3], False, False, P)
+    # amplification
+    r = amp_rate(V1[HK, 0], V1[RET, 0], U1[0], U1[2], Vl[HK, 0], Vl[RET, 0], Ut[0], nc, P)
+    R[3] = nc-U1[2]-(xt-x1)*r[0]
+    s = 0.
+    for k in range(4):
+        h = r[1]*V1[HK, k+1]+r[2]*V1[RET, k+1]
+        g = r[5]*Vl[HK, k+1]+r[6]*Vl[RET, k+1]
+        if k == 0: h += r[3]; g += r[7]
+        if k == 2: h = r[4]; g = 0.
+        A1[3, k] = -(xt-x1)*(h+v*g); A2[3, k] = -(xt-x1)*w*g
+        s += g*dt[k]
+    A1[3, 2] -= 1.
+    A2[3, 4] = -r[0]-(xt-x1)*s
+    Rx[3, 0] = r[0]+(xt-x1)*s*v; Rx[3, 1] = (xt-x1)*s*w
+    # laminar part (momentum, shape)
+    bldif(R, A1, B2, Rx, V1, Vl, U1, Ut, x1, xt, 0., 0., False, False, False, P, W)
+    for i in range(2):
+        a = 0.
+        for m in (0, 1, 3):
+            a += B2[i, m]*dt[m]
+            A1[i, m] += v*B2[i, m]; A2[i, m] = w*B2[i, m]
+        A2[i, 2] = 0.
+        A2[i, 4] = Rx[i, 1]+a
+        Rx[i, 0] -= v*a; Rx[i, 1] = -w*a
+    R[2] = 0.
+    for j in range(4): A1[2, j] = 0.; A2[2, j] = 0.
+    A2[2, 4] = 0.; Rx[2, 0] = Rx[2, 1] = 0.
+    # turbulent part
+    for k in range(4): Utt[k] = Ut[k]
+    blvar(Vt, Ut[0], Ut[1], 0.03, Ut[3], True, False, P)
+    ct, c, f = ctau_init(Vt, P)
+    Utt[2] = ct
+    blvar(Vt, Ut[0], Ut[1], ct, Ut[3], True, False, P)
+    for m in range(4): gt[m] = c*Vt[CTEQ, m+1]+f*Vt[HK, m+1]
+    bldif(Rt, B1, B2, Bx, Vt, V2, Utt, U2, xt, x2, 0., 0., True, False, False, P, W)
+    for i in range(3):
+        R[i] += Rt[i]
+        a = 0.
+        for m in (0, 1, 3):
+            q = B1[i, m]+B1[i, 2]*gt[m]
+            a += q*dt[m]
+            A1[i, m] += v*q; A2[i, m] += w*q
+        for m in range(4): A2[i, m] += B2[i, m]
+        A2[i, 4] += Bx[i, 0]+a
+        Rx[i, 0] -= v*a
+        Rx[i, 1] += Bx[i, 1]-w*a
+
+
+# ============ SMALL LINEAR ALGEBRA ==============
+
+@njit(f'b1({_m},{_v},i8)', **OPTS)
+def gauss(A, b, n):
+    # solves A x = b in place (partial pivoting, row equilibration); returns False if singular
+    for i in range(n):
+        s = 0.
+        for j in range(n): s = max(s, abs(A[i, j]))
+        if not s > 0.: return False
+        s = 1/s
+        for j in range(n): A[i, j] *= s
+        b[i] *= s
+    for k in range(n):
+        p = k
+        for i in range(k+1, n):
+            if abs(A[i, k]) > abs(A[p, k]): p = i
+        if not abs(A[p, k]) > 1e-300: return False
+        if p != k:
+            for j in range(n): A[p, j], A[k, j] = A[k, j], A[p, j]
+            b[p], b[k] = b[k], b[p]
+        for i in range(k+1, n):
+            f = A[i, k]/A[k, k]
+            for j in range(k, n): A[i, j] -= f*A[k, j]
+            b[i] -= f*b[k]
+    for i in range(n-1, -1, -1):
+        for j in range(i+1, n): b[i] -= A[i, j]*b[j]
+        b[i] /= A[i, i]
+    return True
+
+
+@njit(f'b1({_m},i8,i8,{_v},i8[::1],b1[::1])', **OPTS)
+def free_elim(T, m, n, scale, piv, used):
+    # Gauss-Jordan with complete pivoting on the m equations, n unknowns system
+    # [A | I_m] stored in T.  On return row r gives unknown piv[r]:
+    #   x[piv[r]] = sum_k T[r, n+k]*rhs[k] - sum_free T[r, j]*x[j]
+    # The unknowns left free are the ones that keep the pivots largest, so the
+    # elimination does not break down at separation, where ue cannot be prescribed.
+    for i in range(m):
+        s = 0.
+        for j in range(n): s = max(s, abs(T[i, j])*scale[j])
+        s = 1/s if s > 0 else 1.
+        for j in range(n+m): T[i, j] = 1.*(j == n+i)*s if j >= n else T[i, j]*s
+    for j in range(n): used[j] = False
+    for r in range(m):
+        best = -1.; pi = pj = -1
+        for i in range(r, m):
+            for j in range(n):
+                if not used[j]:
+                    v = abs(T[i, j])*scale[j]
+                    if v > best: best, pi, pj = v, i, j
+        if not best > 1e-300: return False
+        if pi != r:
+            for j in range(n+m): T[pi, j], T[r, j] = T[r, j], T[pi, j]
+        used[pj] = True; piv[r] = pj
+        f = 1/T[r, pj]
+        for j in range(n+m): T[r, j] *= f
+        for i in range(m):
+            if i != r:
+                f = T[i, pj]
+                if f != 0.:
+                    for j in range(n+m): T[i, j] -= f*T[r, j]
+    return True
+
+
+# ============ BOUNDARY-LAYER MARCH ==============
+
+@jit
+def stag_state(U1, U2, x1, x2, Ust, w):
+    # stagnation state extrapolated from the first two nodes.
+    # w: weights and derivatives [w1,w2,wk1,wk2, dK/dx1,dK/dx2, w1x1,w1x2,w2x1,w2x2]
+    dx = x2-x1; rx = x2/x1; xst = 1e-6
+    w1 = x2/dx; w2 = -x1/dx
+    k1 = rx/dx; k2 = -1/(rx*dx)
+    k1x1 = -rx/x1/dx+k1/dx; k1x2 = 1/(x1*dx)-k1/dx
+    k2x1 = -k2*(-1/x1-1/dx); k2x2 = -k2*(1/x2+1/dx)
+    for i in range(3): Ust[i] = w1*U1[i]+w2*U2[i]
+    Ust[3] = (k1*U1[3]+k2*U2[3])*xst
+    w[0] = w1; w[1] = w2; w[2] = k1*xst; w[3] = k2*xst
+    w[4] = (k1x1*U1[3]+k2x1*U2[3])*xst; w[5] = (k1x2*U1[3]+k2x2*U2[3])*xst
+    w[6] = w1/dx; w[7] = -w1/dx+1/dx; w[8] = w2/dx-1/dx; w[9] = -w2/dx
+    return xst
+
+
+@jit
+def limit_Hk(U, gap, wake, P, V):
+    # keeps Hk above its physical minimum by raising delta*
+    lim = HKW if wake else 1.02
+    kinematics(V, U[0], U[1]-gap, U[3], wake, P)
+    if V[HK, 0] < lim: U[1] += (lim-V[HK, 0])/(V[HK, 2])
+
+
+@jit
+def pair_system(U1, U2, x1, x2, P, R6, J, Rx6, WK, V1, V2, sgn):
+    # similarity + first interval: 6 equations in the states of the first two nodes
+    Vs, W = WK[0], WK[1]
+    Ust, w = WK[4, 0], WK[4, 1:3].reshape(10)
+    R, A1, A2, Rx = WK[4, 3], WK[4, 4:7], WK[4, 7:10], WK[5, 0:3]
+    xst = stag_state(U1, U2, x1, x2, Ust, w)
+    blvar(Vs, Ust[0], Ust[1], Ust[2], Ust[3], False, False, P)
+    bldif(R, A1, A2, Rx, Vs, Vs, Ust, Ust, xst, xst, 0., 0., False, False, True, P, W)
+    for i in range(3):
+        R6[i] = R[i]
+        rx = 0.
+        for k in range(4):
+            a = A1[i, k]+A2[i, k]
+            if k < 3:
+                J[i, k] = a*w[0]; J[i, 4+k] = a*w[1]
+                rx += a*(U1[k]*(w[6]+w[7])+U2[k]*(w[8]+w[9]))
+            else:
+                J[i, 3] = a*w[2]; J[i, 7] = a*w[3]
+                rx += a*(w[4]+w[5])
+        Rx6[i] = sgn*rx
+    blvar(V1, U1[0], U1[1], U1[2], U1[3], False, False, P)
+    blvar(V2, U2[0], U2[1], U2[2], U2[3], False, False, P)
+    bldif(R, A1, A2, Rx, V1, V2, U1, U2, x1, x2, 0., 0., False, False, False, P, W)
+    for i in range(3):
+        R6[3+i] = R[i]
+        for k in range(4): J[3+i, k] = A1[i, k]; J[3+i, 4+k] = A2[i, k]
+        Rx6[3+i] = sgn*(Rx[i, 0]+Rx[i, 1])
+
+
+@jit
+def march(U, xi, gap, turb, nl, nu, nw, hTE, xf, P, mixed, xt, lim):
+    # Marches the boundary layers and the wake, station by station.
+    #   U    : states in march order (lower, upper, wake), modified in place
+    #   turb : turbulent flag at each station, modified in place
+    #   mixed: False = start-up from a given ue (direct, or prescribed Hk past
+    #          separation); True = sweep that satisfies all BL equations while
+    #          staying close to the current ue-Hk (XFOIL's quasi-normal relation)
+    #   xt   : [2] transition locations (xi), or -1 if laminar to the TE; on input,
+    #          the current estimates (mixed mode)
+    #   lim  : output flags of wake stations held at the lower limit of Hk, where the
+    #          equations have no solution (thick bases at high Re)
+    # Returns the number of stations that failed to converge.
+    V1 = np.zeros((NV, 5)); V2 = np.zeros((NV, 5)); WK = np.zeros((6, NV, 5)); W = np.zeros((NV, 5))
+    R = np.zeros(6); A1 = np.zeros((3, 4)); A2 = np.zeros((3, 4)); Rx = np.zeros((3, 2))
+    R4 = np.zeros(4); T1 = np.zeros((4, 4)); T2 = np.zeros((4, 5)); Tx = np.zeros((4, 2))
+    S4 = np.zeros((5, 5)); b4 = np.zeros(5); S6 = np.zeros((6, 6)); J = np.zeros((6, 8)); Rx6 = np.zeros(6)
+    Ua = np.zeros(4); Ub = np.zeros(4); Uold = np.zeros(4)
+    nfail = 0
+    for si in range(3):
+        wake = si == 2
+        o = 0 if si == 0 else (nl if si == 1 else nl+nu)
+        n = nl if si == 0 else (nu if si == 1 else nw)
+        tb = wake
+        if not wake:
+            xg = xt[si] if mixed else -1.; xt[si] = -1.
+            nu0 = P[MU0]/P[RHO0]
+            if not mixed:
+                # Thwaites estimate at the first two stations
+                K = U[o, 3]/xi[o]
+                th = sqrt(0.45*nu0/(6*K))
+                for i in range(2):
+                    U[o+i, 0] = th; U[o+i, 1] = 2.2*th; U[o+i, 2] = 0.
+            ok = False
+            for it in range(30):
+                pair_system(U[o], U[o+1], xi[o], xi[o+1], P, R, J, Rx6, WK, V1, V2, 1.)
+                for i in range(6):
+                    for k in range(3): S6[i, k] = J[i, k]; S6[i, 3+k] = J[i, 4+k]
+                    R[i] = -R[i]
+                if not gauss(S6, R, 6): break
+                dm = 0.
+                for i in range(2):
+                    for k in range(2): dm = max(dm, abs(R[3*i+k]/U[o+i, k]))
+                    dm = max(dm, abs(R[3*i+2])/10)
+                w = 0.3/dm if dm > 0.3 else 1.
+                for i in range(2):
+                    for k in range(3): U[o+i, k] += w*R[3*i+k]
+                if dm < 1e-8: ok = True; break
+                if not dm < 1e10: break
+            if not ok: nfail += 1
+            blvar(V1, U[o+1, 0], U[o+1, 1], U[o+1, 2], U[o+1, 3], False, False, P)
+            turb[o] = False; turb[o+1] = False
+            i0 = 2
+        else:
+            # first wake station: sums of the two trailing-edge states
+            Ul, Uu, Uw = U[nl-1], U[nl+nu-1], U[o]
+            cl, cu = Ul[2], Uu[2]
+            if not turb[nl-1]: blvar(V2, Ul[0], Ul[1], 0.03, Ul[3], True, False, P); cl = ctau_init(V2, P)[0]
+            if not turb[nl+nu-1]: blvar(V2, Uu[0], Uu[1], 0.03, Uu[3], True, False, P); cu = ctau_init(V2, P)[0]
+            Uw[0] = Ul[0]+Uu[0]; Uw[1] = Ul[1]+Uu[1]+hTE
+            Uw[2] = (cl*Ul[0]+cu*Uu[0])/Uw[0]
+            turb[o] = True
+            blvar(V1, Uw[0], Uw[1]-gap[o], Uw[2], Uw[3], True, True, P)
+            xg = -1.; i0 = 1
+
+        sens = 0.
+        for i in range(i0, n):
+            j = o+i
+            lim[j] = False; nlow = 0
+            x1, x2, g1, g2 = xi[j-1], xi[j], gap[j-1], gap[j]
+            for k in range(4): Ua[k] = U[j-1, k]
+            Ua[1] -= g1
+            u = U[j]
+            was_turb = turb[j]
+            if not mixed:
+                ue = u[3]
+                for k in range(3): u[k] = U[j-1, k]
+                u[1] += g2-g1
+            limit_Hk(u, g2, wake, P, V2)
+            for k in range(4): Uold[k] = u[k]
+            kinematics(V2, u[0], u[1]-g2, u[3], wake, P)
+            Hkref, uref = V2[HK, 0], u[3]; Hk0 = Hkref
+            trip = (not wake) and (not tb) and xf[si] <= x2
+            isct = tb or (mixed and was_turb)
+            tran = (not tb) and (trip or (mixed and was_turb and xg > x1 and xg <= x2))
+            wt = (xg-x1)/(x2-x1) if tran and not trip else -1.
+            near = tran or (xg > x2 and xg < 2*x2-x1)
+            nflip = 0; nout = 0
+            if not isct: u[2] = U[j-1, 2]
+            direct = True; Hktgt = 0.; dm = 1.; xtr = 0.; ok = False
+            for it in range(40):
+                for k in range(4): Ub[k] = u[k]
+                Ub[1] -= g2
+                if not tb:
+                    if not tran:
+                        blvar(V2, Ub[0], Ub[1], 0., Ub[3], False, False, P)
+                        n2, tran = interval_amp(V1, Ua, V2, Ub, x2-x1, P)
+                    # a station that has just become laminar takes the upstream Hk as reference,
+                    # unless transition has merely crossed the node
+                    Hkref = V1[HK, 0] if was_turb and not tran and not near else Hk0
+                    if tran:
+                        if wt < 0.:
+                            wt = first_crossing(V1, Ua, Ub, WK[4, 0], WK[0], x2-x1, P)
+                            if wt < 0.: wt = 1.
+                            wt = min(max(wt, 1e-6), 1-1e-6)
+                        if not isct:
+                            blvar(V2, Ub[0], Ub[1], 0.03, Ub[3], True, False, P)
+                            u[2] = Ub[2] = ctau_init(V2, P)[0]; isct = True
+                        blvar(V2, Ub[0], Ub[1], Ub[2], Ub[3], True, False, P)
+                        xtr = x1+wt*(x2-x1)
+                        transition(R4, T1, T2, Tx, V1, V2, Ua, Ub, x1, x2, xtr, P, WK)
+                        if trip:
+                            # forced transition, unless it happens naturally before the trip
+                            wf = min(max((xf[si]-x1)/(x2-x1), 1e-6), 1-1e-6)
+                            wn = first_crossing(V1, Ua, Ub, WK[4, 0], WK[0], x2-x1, P)
+                            if wn < 0. or wn > wf:
+                                for k in range(4): T2[3, k] = 0.
+                                T2[3, 4] = 1.; R4[3] = xtr-(x1+wf*(x2-x1))
+                        for a in range(3):
+                            R[a] = R4[a]
+                            for k in range(4): A2[a, k] = T2[a, k]
+                    else:
+                        isct = False
+                        u[2] = Ub[2] = n2
+                        bldif(R, A1, A2, Rx, V1, V2, Ua, Ub, x1, x2, 0., 0., False, False, False, P, W)
+                else:
+                    blvar(V2, Ub[0], Ub[1], Ub[2], Ub[3], True, wake, P)
+                    bldif(R, A1, A2, Rx, V1, V2, Ua, Ub, x1, x2, g1, g2, True, wake, False, P, W)
+                    if lim[j]:
+                        R[1] = V2[HK, 0]-HKW
+                        for k in range(4): A2[1, k] = V2[HK, k+1]
+                nq = 5 if tran else 4       # xt is an unknown at the transition station
+                if mixed:
+                    # sensitivity of ue to Hk along the BL characteristic
+                    for a in range(3):
+                        for k in range(4): S4[a, k] = A2[a, k]
+                        b4[a] = 0.
+                    for k in range(4): S4[3, k] = V2[HK, k+1]
+                    b4[3] = 1.
+                    if tran:
+                        for a in range(3): S4[a, 4] = T2[a, 4]
+                        for k in range(5): S4[4, k] = T2[3, k]
+                        S4[3, 4] = 0.; b4[4] = 0.
+                    if gauss(S4, b4, nq) and it < 15:
+                        sn = 1000.*b4[3]*Hkref/uref
+                        sens = sn if it < 5 else 0.5*(sens+sn)
+                for a in range(3):
+                    for k in range(4): S4[a, k] = A2[a, k]
+                    b4[a] = -R[a]
+                for k in range(4): S4[3, k] = 0.
+                if tran:
+                    for a in range(3): S4[a, 4] = T2[a, 4]
+                    for k in range(5): S4[4, k] = T2[3, k]
+                    S4[3, 4] = 0.; b4[4] = -R4[3]
+                if mixed:
+                    for k in range(4): S4[3, k] = V2[HK, k+1]*Hkref
+                    S4[3, 3] += sens/uref
+                    b4[3] = -Hkref*(V2[HK, 0]-Hkref)-sens*(u[3]/uref-1)
+                    if lim[j]:
+                        for k in range(3): S4[3, k] = 0.
+                        S4[3, 3] = 1./uref; b4[3] = 1.-u[3]/uref
+                elif direct or lim[j]: S4[3, 3] = 1.; b4[3] = 0.
+                else:
+                    for k in range(4): S4[3, k] = V2[HK, k+1]
+                    b4[3] = Hktgt-V2[HK, 0]
+                if not gauss(S4, b4, nq): break
+                dm = max(abs(b4[0]/u[0]), abs(b4[1]/u[1]), abs(b4[3]/u[3]))
+                if isct: dm = max(dm, abs(b4[2]/u[2])*(0.1 if mixed else 1.))
+                if tran:
+                    dw = b4[4]/(x2-x1)
+                    dm = max(dm, abs(dw))
+                if not dm < 1e12: break
+                w = 0.3/dm if dm > 0.3 else 1.
+                if (not mixed) and direct:
+                    Hmax = 2.5 if (tb or tran) else 3.8
+                    kinematics(V2, u[0]+w*b4[0], u[1]+w*b4[1]-g2, u[3], wake, P)
+                    if V2[HK, 0] > Hmax or it > 15:
+                        # separation: prescribe a plausible Hk instead of ue
+                        direct = False
+                        H1 = V1[HK, 0]; r = (x2-x1)/Ua[0]
+                        if wake:
+                            c = 0.03*r; Hktgt = H1
+                            for q in range(6): Hktgt -= (Hktgt+c*(Hktgt-1)**3-H1)/(1+3*c*(Hktgt-1)**2)
+                            Hktgt = max(Hktgt, 1.01)
+                        else:
+                            if tran: Hktgt = H1+(0.03*(xtr-x1)-0.15*(x2-xtr))/Ua[0]
+                            elif tb: Hktgt = H1-0.15*r
+                            else: Hktgt = H1+0.03*r
+                            Hktgt = max(Hktgt, Hmax)
+                        if it > 15:
+                            for k in range(3): u[k] = U[j-1, k] if k < 2 else u[k]
+                            u[1] += g2-g1; u[3] = ue
+                        continue
+                for k in (0, 1, 3): u[k] += w*b4[k]
+                if isct: u[2] = min(max(u[2]+w*b4[2], 1e-7), 0.3)
+                limit_Hk(u, g2, wake, P, V2)
+                if wake and mixed and not lim[j]:
+                    if V2[HK, 0] <= HKW: nlow += 1
+                    if nlow > 6: lim[j] = True; continue
+                if tran:
+                    wt += w*dw
+                    if wt >= 1. and not trip:
+                        # transition leaves through the downstream node: back to laminar
+                        nout += 1
+                        if nout > 2 and nflip < 3: tran = False; nflip += 1; nout = 0; wt = -1.
+                    wt = min(max(wt, 1e-6), 1-1e-6) if wt != -1. else wt
+                if dm < 1e-8: ok = True; break
+            if not ok:
+                nfail += 1
+                if mixed and tran and was_turb and xg > x1 and xg < x2:
+                    # no solution near the current ue-Hk: leave it to the coupled Newton step
+                    for k in range(4): u[k] = Uold[k]
+                    wt = (xg-x1)/(x2-x1)
+                elif not dm < 0.1:
+                    # unusable: extrapolate (start-up) or keep the previous state (sweep)
+                    if mixed and isct == was_turb:
+                        for k in range(4): u[k] = Uold[k]
+                    else:
+                        r = sqrt(x2/x1)
+                        if wake:
+                            q = (x2-x1)/(10*U[j-1, 1])
+                            u[0] = U[j-1, 0]; u[1] = (U[j-1, 1]+u[0]*q)/(1+q)
+                        else: u[0] = U[j-1, 0]*r; u[1] = U[j-1, 1]*r
+                        u[3] = Uold[3]
+                        if tb: u[2] = U[j-1, 2]
+                        elif isct: u[2] = 0.05
+            for k in range(4): Ub[k] = u[k]
+            Ub[1] -= g2
+            if not tb and not tran:
+                blvar(V2, Ub[0], Ub[1], 0., Ub[3], False, False, P)
+                if not ok:
+                    n2, t2 = interval_amp(V1, Ua, V2, Ub, x2-x1, P)
+                    u[2] = n2 if not t2 else P[NCRIT]-1e-6
+            if tran: tb = True; xt[si] = x1+wt*(x2-x1)
+            turb[j] = tb
+            blvar(V1, Ub[0], Ub[1], u[2] if tb else 0., Ub[3], tb, wake, P)
+    return nfail
+
+
+@jit
+def assemble(U, xi, gap, turb, nl, nu, nw, hTE, xf, P, R, A, B, C, Jp, Bu, xt, jt, Rt, At, Bt, Ct, lim):
+    # Boundary-layer residuals and Jacobians at every station.
+    #   R[j]: residual, A[j]: d/dU[j], B[j]: d/dU[j-1], C[j]: d/d(sstag)
+    #   Jp[si]: 6x8 Jacobian of the first two stations of each surface
+    #   xt: transition locations; jt: transition stations (-1 if none), whose systems,
+    #   including xt and the amplification equation, are Rt, At, Bt, Ct
+    #   B, Bu at the first wake station: d/dU at the lower/upper trailing edge
+    V1 = np.zeros((NV, 5)); V2 = np.zeros((NV, 5)); WK = np.zeros((6, NV, 5)); W = np.zeros((NV, 5))
+    Tx = np.zeros((4, 2)); R6 = np.zeros(6); C6 = np.zeros(6); Rx = np.zeros((3, 2)); Ua = np.zeros(4); Ub = np.zeros(4)
+    for si in range(3):
+        wake = si == 2
+        o = 0 if si == 0 else (nl if si == 1 else nl+nu)
+        n = nl if si == 0 else (nu if si == 1 else nw)
+        sg = 1. if si == 0 else -1.
+        if wake:
+            Ul, Uu, Uw = U[nl-1], U[nl+nu-1], U[o]
+            ts = Ul[0]+Uu[0]
+            ct = 0.
+            for q in range(2):
+                Ut = Ul if q == 0 else Uu
+                D = B[o] if q == 0 else Bu
+                for a in range(3):
+                    for k in range(4): D[a, k] = 0.
+                D[0, 0] = -1.; D[1, 1] = -1.
+                if turb[(nl if q == 0 else nl+nu)-1]: c = Ut[2]; D[2, 2] = -Ut[0]/ts
+                else:
+                    blvar(V2, Ut[0], Ut[1], 0.03, Ut[3], True, False, P)
+                    c, e, f = ctau_init(V2, P)
+                    for k in range(4): D[2, k] = -Ut[0]/ts*(e*V2[CTEQ, k+1]+f*V2[HK, k+1])
+                ct += c*Ut[0]/ts
+                Rx[q, 0] = c
+            B[o, 2, 0] -= (Rx[0, 0]-ct)/ts; Bu[2, 0] -= (Rx[1, 0]-ct)/ts
+            R[o, 0] = Uw[0]-ts; R[o, 1] = Uw[1]-(Ul[1]+Uu[1]+hTE); R[o, 2] = Uw[2]-ct
+            for a in range(3):
+                for k in range(4): A[o, a, k] = 1.*(a == k)
+                C[o, a] = 0.
+            i0 = 1
+        else:
+            jt[si] = -1
+            pair_system(U[o], U[o+1], xi[o], xi[o+1], P, R6, Jp[si], C6, WK, V1, V2, sg)
+            for a in range(3):
+                R[o, a] = R6[a]; R[o+1, a] = R6[3+a]; C[o, a] = C6[a]; C[o+1, a] = C6[3+a]
+            i0 = 2
+        for k in range(4): Ua[k] = U[o+i0-1, k]
+        Ua[1] -= gap[o+i0-1]
+        blvar(V1, Ua[0], Ua[1], Ua[2], Ua[3], wake, wake, P)
+        for i in range(i0, n):
+            j = o+i
+            for k in range(4): Ub[k] = U[j, k]
+            Ub[1] -= gap[j]
+            blvar(V2, Ub[0], Ub[1], Ub[2], Ub[3], turb[j], wake, P)
+            if turb[j] and not turb[j-1]:
+                x1, x2 = xi[j-1], xi[j]; dx = x2-x1
+                jt[si] = j
+                xt[si] = min(max(xt[si], x1+1e-6*dx), x2-1e-6*dx)
+                transition(Rt[si], Bt[si], At[si], Tx, V1, V2, Ua, Ub, x1, x2, xt[si], P, WK)
+                for a in range(4): Ct[si, a] = sg*(Tx[a, 0]+Tx[a, 1])
+                if xf[si] <= x2:
+                    wf = min(max((xf[si]-x1)/dx, 1e-6), 1-1e-6)
+                    wn = first_crossing(V1, Ua, Ub, WK[4, 0], WK[0], dx, P)
+                    if wn < 0. or wn > wf:
+                        for k in range(4): Bt[si, 3, k] = 0.; At[si, 3, k] = 0.
+                        At[si, 3, 4] = 1.; Rt[si, 3] = xt[si]-(x1+wf*dx); Ct[si, 3] = -sg
+                for a in range(3):
+                    R[j, a] = Rt[si, a]
+                for k in range(4): Ua[k] = Ub[k]
+                V1, V2 = V2, V1
+                continue
+            else:
+                bldif(R[j], B[j], A[j], Rx, V1, V2, Ua, Ub, xi[j-1], xi[j], gap[j-1], gap[j],
+                      turb[j], wake, False, P, W)
+            for a in range(3): C[j, a] = sg*(Rx[a, 0]+Rx[a, 1])
+            if lim[j]:      # Hk at its limit instead of the shape parameter equation
+                R[j, 1] = V2[HK, 0]-HKW; C[j, 1] = 0.
+                for k in range(4): A[j, 1, k] = V2[HK, k+1]; B[j, 1, k] = 0.
+            V1, V2 = V2, V1
+            for k in range(4): Ua[k] = Ub[k]
+
+
+# ============ VISCOUS-INVISCID COUPLING ==============
+
+@jit
+def eliminate(U, turb, xi, nl, nu, nw, R, A, B, C, Jp, Bu, jt, Rt, At, Bt, Ct, D, Rue, st0, st1, ua):
+    # Newton step of the coupled system.  The three BL equations at each station
+    # are eliminated by a forward sweep that keeps one well-conditioned local
+    # unknown per station, leaving a dense system of size N+1 for the ue equation.
+    #   D   : d(ue)/d(mass), march order;  Rue : ue residual
+    #   st0, st1 : d(sstag)/d(ue) at the first lower/upper station
+    #   ua  : d(ueinv)/d(alpha)
+    # Returns dU, dU/d(alpha) (N x 4), dxt, dxt/d(alpha) (2), success flag
+    N = nl+nu+nw; nf = nl+nu
+    # S[j, k, c]: dU[j,k] as a linear function of the retained unknowns c.  For a station j on a
+    # surface starting at o only c = o..j and the last two columns are set (0..j in the wake)
+    S = np.empty((N, 4, N+2))
+    T = np.zeros((6, 14)); Q = np.zeros((3, 4))
+    scale = np.zeros(8); piv = np.zeros(6, np.int64); used = np.zeros(8, np.bool_)
+    ks, kc = N, N+1     # columns of d(sstag) and of the constant term
+    dU = np.zeros((N, 4)); dUa = np.zeros((N, 4)); dx = np.zeros((2, 2)); Sx = np.zeros((2, N+2))
+    q4 = np.zeros(4)
+    for si in range(3):
+        o = 0 if si == 0 else (nl if si == 1 else nf)
+        n = nl if si == 0 else (nu if si == 1 else nw)
+        c0 = 0 if si == 2 else o    # first active column
+        for j in range(o, o+n):
+            for k in range(4):
+                if si == 2 or j < o+2:
+                    for c in range(c0, max(j, o+1)+1): S[j, k, c] = 0.
+                S[j, k, j] = 0.; S[j, k, ks] = 0.; S[j, k, kc] = 0.
+        if si < 2:
+            for i in range(6):
+                for k in range(8): T[i, k] = Jp[si, i, k]
+            for i in range(2):
+                scale[4*i] = U[o+i, 0]; scale[4*i+1] = U[o+i, 1]; scale[4*i+2] = 1.; scale[4*i+3] = U[o+i, 3]
+            if not free_elim(T, 6, 8, scale, piv, used): return dU, dUa, dx, False
+            c = o
+            for k in range(8):
+                if not used[k]:
+                    S[o+k//4, k % 4, c] = 1.
+                    for r in range(6): S[o+piv[r]//4, piv[r] % 4, c] = -T[r, k]
+                    c += 1
+            for r in range(6):
+                a = b = 0.
+                for m in range(6):
+                    a -= T[r, 8+m]*C[o+m//3, m % 3]; b -= T[r, 8+m]*R[o+m//3, m % 3]
+                S[o+piv[r]//4, piv[r] % 4, ks] = a; S[o+piv[r]//4, piv[r] % 4, kc] = b
+            i0 = 2
+        else:
+            for a in range(3):
+                for k in range(4):
+                    f, g = B[o, a, k], Bu[a, k]
+                    if f != 0.:
+                        for c in range(nl): S[o, a, c] -= f*S[nl-1, k, c]
+                    if g != 0.:
+                        for c in range(nl, nf): S[o, a, c] -= g*S[nf-1, k, c]
+                    for c in (ks, kc): S[o, a, c] -= f*S[nl-1, k, c]+g*S[nf-1, k, c]
+                S[o, a, kc] -= R[o, a]
+            S[o, 3, o] = 1.
+            i0 = 1
+        for i in range(i0, n):
+            j = o+i
+            if si < 2 and j == jt[si]:
+                # transition station: 4 equations, unknowns U and xt
+                for a in range(4):
+                    for k in range(5): T[a, k] = At[si, a, k]
+                scale[0] = U[j, 0]; scale[1] = U[j, 1]; scale[2] = U[j, 2]; scale[3] = U[j, 3]
+                scale[4] = xi[j]-xi[j-1]
+                if not free_elim(T, 4, 5, scale, piv, used): return dU, dUa, dx, False
+                fr = 4
+                for k in range(4):
+                    if not used[k]: fr = k
+                if fr < 4:
+                    for c in range(c0, j): S[j, fr, c] = 0.
+                    S[j, fr, j] = 1.
+                else: Sx[si, j] = 1.
+                for r in range(4):
+                    p = piv[r]
+                    row = S[j, p] if p < 4 else Sx[si]
+                    for k in range(4):
+                        q4[k] = 0.
+                        for m in range(4): q4[k] -= T[r, 5+m]*Bt[si, m, k]
+                    for c in range(c0, j):
+                        row[c] = q4[0]*S[j-1, 0, c]+q4[1]*S[j-1, 1, c]+q4[2]*S[j-1, 2, c]+q4[3]*S[j-1, 3, c]
+                    for c in (ks, kc):
+                        row[c] = q4[0]*S[j-1, 0, c]+q4[1]*S[j-1, 1, c]+q4[2]*S[j-1, 2, c]+q4[3]*S[j-1, 3, c]
+                    for m in range(4): row[ks] -= T[r, 5+m]*Ct[si, m]; row[kc] -= T[r, 5+m]*Rt[si, m]
+                    row[j] = -T[r, fr]
+                continue
+            for a in range(3):
+                for k in range(4): T[a, k] = A[j, a, k]
+            scale[0] = U[j, 0]; scale[1] = U[j, 1]; scale[2] = U[j, 2] if turb[j] else 1.; scale[3] = U[j, 3]
+            if not free_elim(T, 3, 4, scale, piv, used): return dU, dUa, dx, False
+            f = 0
+            for k in range(4):
+                if not used[k]: f = k
+            for c in range(c0, j): S[j, f, c] = 0.
+            S[j, f, j] = 1.
+            for r in range(3):
+                p = piv[r]
+                for k in range(4):
+                    q = 0.
+                    for m in range(3): q -= T[r, 4+m]*B[j, m, k]
+                    Q[r, k] = q
+                q0, q1, q2, q3 = Q[r, 0], Q[r, 1], Q[r, 2], Q[r, 3]
+                for c in range(c0, j):
+                    S[j, p, c] = q0*S[j-1, 0, c]+q1*S[j-1, 1, c]+q2*S[j-1, 2, c]+q3*S[j-1, 3, c]
+                for c in (ks, kc):
+                    S[j, p, c] = q0*S[j-1, 0, c]+q1*S[j-1, 1, c]+q2*S[j-1, 2, c]+q3*S[j-1, 3, c]
+                for m in range(3):
+                    S[j, p, ks] -= T[r, 4+m]*C[j, m]; S[j, p, kc] -= T[r, 4+m]*R[j, m]
+                S[j, p, j] = -T[r, f]
+    # dense system: d(ue) - D*d(mass) = -Rue, d(mass) = ds*d(ue) + ue*d(ds)
+    G = np.zeros((N+1, N+1)); rhs = np.zeros((N+1, 2)); X = np.zeros((N, 2))
+    for i in range(N):
+        d, u = U[i, 1], U[i, 3]
+        for q in range(2): X[i, q] = d*S[i, 3, ks+q]+u*S[i, 1, ks+q]
+    DX = np.dot(D, X)
+    for i in range(N):
+        G[i, N] = S[i, 3, ks]-DX[i, 0]
+        rhs[i, 0] = -Rue[i]-(S[i, 3, kc]-DX[i, 1])
+        rhs[i, 1] = ua[i]
+        a = nl if (i >= nl and i < nf) else 0
+        for c in range(a, max(i, a+1)+1): G[i, c] = S[i, 3, c]
+    # D*d(mass), in blocks that follow the triangular structure
+    for (a, b) in ((0, nl), (nl, nf), (nf, N)):
+        if b == N: cuts = (a, b, b)
+        else: cuts = (a, (a+b)//2, b)
+        for q in range(2):
+            r0, r1 = cuts[q], cuts[q+1]
+            if r1 <= r0: continue
+            cl = 0 if a == nf else a
+            W = np.zeros((r1-r0, r1-cl))
+            for j in range(r0, r1):
+                d, u = U[j, 1], U[j, 3]
+                for c in range(cl, max(j, cl+1)+1): W[j-r0, c-cl] = d*S[j, 3, c]+u*S[j, 1, c]
+            Y = np.dot(np.ascontiguousarray(D[:, r0:r1]), W)
+            for i in range(N):
+                for c in range(r1-cl): G[i, cl+c] -= Y[i, c]
+    for c in range(2): G[N, c] = -st0*S[0, 3, c]; G[N, nl+c] = -st1*S[nl, 3, nl+c]
+    G[N, N] = -st0*S[0, 3, ks]-st1*S[nl, 3, ks]
+    G[N, N] += 1.
+    rhs[N, 0] = st0*S[0, 3, kc]+st1*S[nl, 3, kc]
+    for i in range(N+1):
+        s = 0.
+        for c in range(N+1): s = max(s, abs(G[i, c]))
+        if not (s > 0. and s < 1e300): return dU, dUa, dx, False
+    y = np.linalg.solve(G, rhs)
+    y0 = y[:, 0].copy(); y1 = y[:, 1].copy()
+    for j in range(N):
+        c0 = 0 if (j < nl or j >= nf) else nl
+        c1 = max(j, c0+1)+1
+        for k in range(4):
+            a = S[j, k, kc]+S[j, k, ks]*y0[N]; b = S[j, k, ks]*y1[N]
+            a += np.dot(S[j, k, c0:c1], y0[c0:c1]); b += np.dot(S[j, k, c0:c1], y1[c0:c1])
+            dU[j, k] = a; dUa[j, k] = b
+    for si in range(2):
+        if jt[si] >= 0:
+            for c in range(N+1): dx[si, 0] += Sx[si, c]*y0[c]; dx[si, 1] += Sx[si, c]*y1[c]
+            dx[si, 0] += Sx[si, kc]
+    return dU, dUa, dx, True
+
+
+@jit
+def step_limit(U, dU, turb, w):
+    # under-relaxation factor (same limits as XFOIL)
+    for j in range(U.shape[0]):
+        r = dU[j, 2]/U[j, 2] if turb[j] else dU[j, 2]/10.
+        for q in (r, dU[j, 0]/U[j, 0], dU[j, 1]/U[j, 1], abs(dU[j, 3])/0.25):
+            if w*q > 1.5: w = 1.5/q
+            if w*q < -0.5: w = -0.5/q
+    return w
+
+
+@jit
+def apply_step(U, dU, w, turb, gap, nf, P):
+    V = np.zeros((NV, 5))
+    for j in range(U.shape[0]):
+        for k in range(4): U[j, k] += w*dU[j, k]
+        if turb[j]: U[j, 2] = min(max(U[j, 2], 1e-7), 0.25)
+        limit_Hk(U[j], gap[j], j >= nf, P, V)
+
+
+# ============ PANEL METHOD ==============
+
+@jit
+def _panel(x1, z1, x2, z2, xi, zi):
+    tx = x2-x1; tz = z2-z1
+    d = sqrt(tx*tx+tz*tz)
+    if d < 1e-15: return 1., 0., 0., 0., 0., 0., 0., 0., 0.
+    tx /= d; tz /= d
+    a = xi-x1; b = zi-z1
+    x = a*tx+b*tz; z = -a*tz+b*tx
+    r1 = sqrt(x*x+z*z); r2 = sqrt((x-d)**2+z*z)
+    t1 = atan2(z, x); t2 = atan2(z, x-d)
+    l1 = l2 = 0.
+    if r1 < 1e-9: t1 = t2 = pi
+    else: l1 = log(r1)
+    if r2 < 1e-9: t1 = t2 = 0.
+    else: l2 = log(r2)
+    return tx, tz, x, z, d, l1, l2, t1, t2
+
+
+@jit
+def vortex_velocity(x1, z1, x2, z2, xi, zi):
+    # linear-vortex panel: velocity per unit strength at each end (a, b)
+    tx, tz, x, z, d, l1, l2, t1, t2 = _panel(x1, z1, x2, z2, xi, zi)
+    if d == 0.: return 0., 0., 0., 0.
+    dt = t2-t1; dl = l1-l2
+    u2 = -(2*z*dl-2*x*dt)/(4*pi*d); u1 = dt/(2*pi)-u2
+    w2 = -(x*dl-d+z*dt)/(2*pi*d); w1 = -dl/(2*pi)-w2
+    return u1*tx-w1*tz, u1*tz+w1*tx, u2*tx-w2*tz, u2*tz+w2*tx
+
+
+@jit
+def source_velocity(x1, z1, x2, z2, xi, zi):
+    # constant-source panel
+    tx, tz, x, z, d, l1, l2, t1, t2 = _panel(x1, z1, x2, z2, xi, zi)
+    if d == 0.: return 0., 0.
+    u = (l1-l2)/(2*pi); w = (t2-t1)/(2*pi)
+    return u*tx-w*tz, u*tz+w*tx
+
+
+@jit
+def linsource_velocity(x1, z1, x2, z2, xi, zi):
+    # linear-source panel: velocity per unit strength at each end
+    tx, tz, x, z, d, l1, l2, t1, t2 = _panel(x1, z1, x2, z2, xi, zi)
+    if d == 0.: return 0., 0., 0., 0.
+    a = (l1-l2)/(2*pi); u2 = (x*(l1-l2)-d+z*(t2-t1))/(2*pi*d); u1 = a-u2
+    a = (t2-t1)/(2*pi); w2 = (-z*(l1-l2)+x*(t2-t1))/(2*pi*d); w1 = a-w2
+    return u1*tx-w1*tz, u1*tz+w1*tx, u2*tx-w2*tz, u2*tz+w2*tx
+
+
+@jit
+def airfoil_influence(X, tcp, tdp):
+    # streamfunction influence at the airfoil nodes of
+    #   A : linear vortices on the airfoil, TE panel and surface psi  (N+1)x(N+1)
+    #   B : constant sources on the airfoil panels                    (N+1)x(N-1)
+    N = X.shape[1]
+    A = np.zeros((N+1, N+1)); B = np.zeros((N+1, N-1))
+    c = 0.5/pi
+    for i in range(N):
+        xi, zi = X[0, i], X[1, i]
+        for j in range(N):
+            k = j+1 if j < N-1 else 0
+            tx, tz, x, z, d, l1, l2, t1, t2 = _panel(X[0, j], X[1, j], X[0, k], X[1, k], xi, zi)
+            if d == 0.: continue
+            r1 = x*x+z*z; r2 = (x-d)**2+z*z
+            p1 = c*(z*(t2-t1)-d+x*l1-(x-d)*l2)
+            p2 = (x*p1+c*(0.5*r2*l2-0.5*r1*l1-0.25*r2+0.25*r1))/d
+            ps = c*(x*(t1-t2)+d*t2+z*l1-z*l2)
+            ps = ps-0.25*d if t1+t2 > pi else ps+0.75*d
+            if j < N-1:
+                A[i, j] += p1-p2; A[i, j+1] += p2
+                B[i, j] = ps
+            else:   # trailing-edge panel: constant source and vortex
+                q = 0.5*tcp*ps-0.5*tdp*p1
+                A[i, 0] -= q; A[i, N-1] += q
+        A[i, N] = -1.
+    return A, B
+
+
+@jit
+def linsource_stream(x1, z1, x2, z2, xi, zi):
+    tx, tz, x, z, d, l1, l2, t1, t2 = _panel(x1, z1, x2, z2, xi, zi)
+    if d == 0.: return 0., 0.
+    if t1 < 0: t1 += 2*pi
+    if t2 < 0: t2 += 2*pi
+    r1 = x*x+z*z; r2 = (x-d)**2+z*z
+    c = 0.5/pi
+    p1 = c*(x*(t1-t2)+t2*d+z*(l1-l2))
+    p2 = (x*p1+c*(0.5*r2*t2-0.5*r1*t1-0.5*z*d))/d
+    return p1-p2, p2
+
+
+@jit
+def wake_source_stream(X, Xw):
+    # streamfunction at the airfoil nodes due to the wake sources, (N+1)x(Nw-1).
+    # Two-piece linear sources: half panels around each wake node
+    N, Nw = X.shape[1], Xw.shape[1]
+    B = np.zeros((N+1, Nw-1))
+    for i in range(N):
+        xi, zi = X[0, i], X[1, i]
+        for j in range(Nw-1):
+            xa, za, xb, zb = Xw[0, j], Xw[1, j], Xw[0, j+1], Xw[1, j+1]
+            xm, zm = 0.5*(xa+xb), 0.5*(za+zb)
+            if j == Nw-2: xb = 2*xb-xm; zb = 2*zb-zm    # ghost extension
+            a, b = linsource_stream(xa, za, xm, zm, xi, zi)
+            if j > 0: B[i, j] += 0.5*a+b; B[i, j-1] += 0.5*a
+            else: B[i, j] += a+b     # up to the trailing edge, the strength of the first interval
+            a, b = linsource_stream(xm, zm, xb, zb, xi, zi)
+            B[i, j] += a+0.5*b
+            if j < Nw-2: B[i, j+1] += 0.5*b
+            else: B[i, j] += 0.5*b
+    return B
+
+
+@jit
+def gamma_velocity(X, tcp, tdp, x, z, Vg):
+    # velocity at (x,z) per unit airfoil vortex strength, Vg (2xN)
+    N = X.shape[1]
+    Vg[:] = 0.
+    for j in range(N-1):
+        a, b, c, d = vortex_velocity(X[0, j], X[1, j], X[0, j+1], X[1, j+1], x, z)
+        Vg[0, j] += a; Vg[1, j] += b; Vg[0, j+1] += c; Vg[1, j+1] += d
+    u, w = source_velocity(X[0, N-1], X[1, N-1], X[0, 0], X[1, 0], x, z)
+    a, b, c, d = vortex_velocity(X[0, N-1], X[1, N-1], X[0, 0], X[1, 0], x, z)
+    f = -0.5*tcp*u+0.5*tdp*(a+c); g = -0.5*tcp*w+0.5*tdp*(b+d)
+    Vg[0, 0] += f; Vg[1, 0] += g; Vg[0, N-1] -= f; Vg[1, N-1] -= g
+
+
+@jit
+def trace_wake(X, gam, tcp, tdp, Vx, Vz, x0, z0, sv):
+    # wake trajectory by a predictor-corrector march along the inviscid streamline.
+    # Returns points, unit tangents, and Cgam = d(wake ue)/d(gamma)
+    N, Nw = X.shape[1], len(sv)
+    Xw = np.zeros((2, Nw)); T = np.zeros((2, Nw)); C = np.zeros((Nw, N)); Vg = np.zeros((2, N))
+    Xw[0, 0] = x0; Xw[1, 0] = z0
+    for i in range(Nw-1):
+        for q in range(2):
+            j = i+q
+            gamma_velocity(X, tcp, tdp, Xw[0, j], Xw[1, j], Vg)
+            u, w = Vx, Vz
+            for k in range(N): u += Vg[0, k]*gam[k]; w += Vg[1, k]*gam[k]
+            v = sqrt(u*u+w*w)
+            T[0, j] = u/v; T[1, j] = w/v
+            ds = sv[i+1]-sv[i]
+            if q == 0:
+                Xw[0, i+1] = Xw[0, i]+ds*T[0, i]; Xw[1, i+1] = Xw[1, i]+ds*T[1, i]
+            else:
+                Xw[0, i+1] = Xw[0, i]+ds*0.5*(T[0, i]+T[0, i+1])
+                Xw[1, i+1] = Xw[1, i]+ds*0.5*(T[1, i]+T[1, i+1])
+    for i in range(Nw):
+        gamma_velocity(X, tcp, tdp, Xw[0, i], Xw[1, i], Vg)
+        for k in range(N): C[i, k] = Vg[0, k]*T[0, i]+Vg[1, k]*T[1, i]
+    return Xw, T, C
+
+
+@jit
+def wake_source_velocity(X, Xw, T):
+    # tangential velocity at the wake nodes due to all sources, Nw x (N+Nw-2)
+    N, Nw = X.shape[1], Xw.shape[1]
+    C = np.zeros((Nw, N+Nw-2))
+    c0 = 0.5/pi
+    for i in range(Nw):
+        xi, zi, tx, tz = Xw[0, i], Xw[1, i], T[0, i], T[1, i]
+        e = 1 if i == 0 else 0
+        for j in range(e, N-1-e):
+            u, w = source_velocity(X[0, j], X[1, j], X[0, j+1], X[1, j+1], xi, zi)
+            C[i, j] = u*tx+w*tz
+        for j in range(Nw):
+            jm, jp = max(j-1, 0), min(j+1, Nw-1)
+            xc, zc = Xw[0, j], Xw[1, j]
+            xl, zl = 0.5*(Xw[0, jm]+xc), 0.5*(Xw[1, jm]+zc)
+            xr, zr = 0.5*(Xw[0, jp]+xc), 0.5*(Xw[1, jp]+zc)
+            if j == Nw-1: xr, zr = 2*xc-xl, 2*zc-zl
+            if i == j:
+                d1 = sqrt((xc-xl)**2+(zc-zl)**2); d2 = sqrt((xr-xc)**2+(zr-zc)**2)
+                if j == 0:
+                    dl = sqrt((X[0, 1]-X[0, 0])**2+(X[1, 1]-X[1, 0])**2)
+                    du = sqrt((X[0, N-1]-X[0, N-2])**2+(X[1, N-1]-X[1, N-2])**2)
+                    C[i, 0] += c0*(log(dl/d2)+1); C[i, N-2] += c0*(log(du/d2)+1)
+                    C[i, N-1] -= c0
+                elif j < Nw-1:
+                    a = 0.5*c0*log(d1/d2)
+                    C[i, N-2+j] += a+c0; C[i, N-1+j] += a-c0
+            elif j == 0:
+                a, b, c, d = linsource_velocity(xc, zc, xr, zr, xi, zi)
+                C[i, N-1] += c*tx+d*tz
+                a = a*tx+b*tz
+                C[i, 0] += a; C[i, N-2] += a
+            elif j == Nw-1:
+                u, w = source_velocity(xl, zl, xr, zr, xi, zi)
+                C[i, N+Nw-3] += u*tx+w*tz
+            else:
+                a, b, c, d = linsource_velocity(xl, zl, xc, zc, xi, zi)
+                p, q = a*tx+b*tz, c*tx+d*tz
+                # the source strength at the node is the average of both panels
+                C[i, N-2+j] += p+0.5*q; C[i, N-1+j] += 0.5*q
+                a, b, c, d = linsource_velocity(xc, zc, xr, zr, xi, zi)
+                p, q = a*tx+b*tz, c*tx+d*tz
+                C[i, N-2+j] += 0.5*p; C[i, N-1+j] += 0.5*p+q
+    return C
+
+
+@jit
+def sharp_te_rows(X, xi, zi, cx, cz):
+    # velocity along (cx,cz) at an interior point (xi,zi) due to the airfoil vortices (N)
+    # and airfoil sources (N-1); used to close the system at a sharp trailing edge
+    N = X.shape[1]
+    Vg = np.zeros((2, N)); a = np.zeros(N); b = np.zeros(N-1)
+    gamma_velocity(X, 0., 0., xi, zi, Vg)
+    for j in range(N): a[j] = Vg[0, j]*cx+Vg[1, j]*cz
+    for j in range(N-1):
+        u, w = source_velocity(X[0, j], X[1, j], X[0, j+1], X[1, j+1], xi, zi)
+        b[j] = u*cx+w*cz
+    return a, b
+
+
+@jit
+def sharp_te_wake_row(Xw, xi, zi, cx, cz):
+    # same, due to the wake sources (Nw-1)
+    Nw = Xw.shape[1]; r = np.zeros(Nw-1)
+    for j in range(Nw-1):
+        xa, za, xb, zb = Xw[0, j], Xw[1, j], Xw[0, j+1], Xw[1, j+1]
+        xm, zm = 0.5*(xa+xb), 0.5*(za+zb)
+        if j == Nw-2: xb = 2*xb-xm; zb = 2*zb-zm
+        a, b, c, d = linsource_velocity(xa, za, xm, zm, xi, zi)
+        p, q = a*cx+b*cz, c*cx+d*cz
+        if j > 0: r[j] += 0.5*p+q; r[j-1] += 0.5*p
+        else: r[j] += p+q
+        a, b, c, d = linsource_velocity(xm, zm, xb, zb, xi, zi)
+        p, q = a*cx+b*cz, c*cx+d*cz
+        r[j] += p+0.5*q
+        if j < Nw-2: r[j+1] += 0.5*q
+        else: r[j] += 0.5*q
+    return r
+
+
+#===============================================================================
+# AIRFOIL, SOLVER AND POST-PROCESSING
+#===============================================================================
 
 #-------------------------------------------------------------------------------
 class Geom:   # geometry
@@ -90,45 +1564,59 @@ class Oper:   # operating conditions and flags
 class Isol:   # inviscid solution variables
     def __init__(S):
         S.AIC = []                   # aero influence coeff matrix
+        S.LU = None                  # its LU factorization
+        S.Bp = []                    # d(gamma)/d(airfoil source); depends on the geometry only
         S.gamref = []                # 0,90-deg alpha vortex strengths at airfoil nodes
         S.gam = []                   # vortex strengths at airfoil nodes (for current alpha)
         S.sstag = 0.                 # s location of stagnation point
-        S.sstag_g = np.array([0,0])  # lin of sstag w.r.t. adjacent gammas
         S.sstag_ue = np.array([0,0]) # lin of sstag w.r.t. adjacent ue values
-        S.Istag = [0,0]             # node indices before/after stagnation
+        S.Istag = [0,0]              # node indices before/after stagnation
         S.sgnue = []                 # +/- 1 on upper/lower surface nodes
         S.xi = []                    # distance from the stagnation at all points
         S.uewi = []                  # inviscid edge velocity in wake
         S.uewiref = []               # 0,90-deg alpha inviscid ue solutions on wake
-    
+        S.onnode = None              # node on which the stagnation point lies, if any
+        S.alpha_wake = None          # angle of attack (deg) for which the wake was built
+
 #-------------------------------------------------------------------------------
 class Vsol:   # viscous solution variables
     def __init__(S):
-        S.th  = []              # theta = momentum thickness [Nsys]
-        S.ds = []               # delta star = displacement thickness [Nsys]
         S.Is = []               # 3 arrays of surface indices
         S.wgap = []             # wake gap over wake points
-        S.ue_m = []             # linearization of ue w.r.t. mass (all nodes)
-        S.sigma_m = []          # d(source)/d(mass) matrix
-        S.ue_sigma = []         # d(ue)/d(source) matrix
-        S.turb = []             # flag over nodes indicating if turbulent (1) or lam (0) 
-        S.xt = 0.               # transition location (xi) on current surface under consideration
-        S.Xt = np.zeros((2,2))  # transition xi/x for lower and upper surfaces 
+        S.ue_mu = []            # d(ue)/d(mass) for unsigned ue, mass (all nodes)
+        S.dsource = None        # panel lengths used by sigma_m
+        S.turb = []             # flag over nodes indicating if turbulent (1) or lam (0)
+        S.Xt = np.zeros((2,2))  # transition xi/x for lower and upper surfaces
+        S.sgn = []              # +/- 1 on all nodes, sign of ue
+        S.str = np.full(2, np.nan) # transition arclength s, lower/upper (nan if laminar)
 
- 
+    @property
+    def sigma_m(S):
+        # d(source)/d(mass) matrix, sparse
+        sa, sw = S.dsource; N, Nw = len(sa)+1, len(sw)+1
+        i = np.arange(N+Nw-2); j = np.r_[np.arange(N-1), N+np.arange(Nw-1)]
+        v = 1./np.r_[sa, sw]
+        return sparse.csr_matrix((np.r_[-v*S.sgn[j], v*S.sgn[j+1]], (np.r_[i,i], np.r_[j,j+1])),
+                                 shape=(N+Nw-2, N+Nw))
+
+    @property
+    def ue_m(S):
+        # d(ue)/d(mass) matrix, all nodes
+        return S.sgn[:,None]*S.ue_mu*S.sgn
+
 #-------------------------------------------------------------------------------
 class Glob:    # global parameters
     def __init__(S):
         S.Nsys = 0      # number of equations and states
         S.U = []        # primary states (th,ds,sa,ue) [4 x Nsys]
-        S.dU = []       # primary state update
-        S.dalpha = 0.   # angle of attack update
-        S.conv = True   # converged flag
-        S.R = []        # residuals [3*Nsys x 1]
-        S.R_U = []      # residual Jacobian w.r.t. primary states
-        S.R_x = []      # residual Jacobian w.r.t. xi (s-values) [3*Nsys x Nsys]
-        S.R_V = []      # global Jacobian [4*Nsys x 4*Nsys]
-        S.realloc = False # if True, system Jacobians will be re-allocated
+        S.dUda = None   # sensitivity of the states to angle of attack [4 x Nsys], per degree
+        S.dxda = np.zeros(2)    # sensitivity of the transition locations
+        S.alpha = 0.    # angle of attack of the stored solution
+        S.retrip = 0.   # minimum Re_theta used for forced transition (see Param.Retrip)
+        S.conv = False  # converged flag
+        S.nlim = 0      # number of wake stations held at the lower limit of Hk
+        S.niter = 0     # Newton iterations used by the last solve
+        S.Rnorm = 0.    # final residual norm (boundary-layer + edge-velocity equations)
 
 #-------------------------------------------------------------------------------
 class Post:    # post-processing outputs, distributions
@@ -161,15 +1649,23 @@ class Param:    # parameters
     def __init__(S):
         S.verb   = 1     # printing verbosity level (higher -> more verbose)
         S.rtol   = 1e-10 # residual tolerance for Newton
+        S.autocont = True # if a point fails, approach it from easier angles of attack
         S.niglob = 50    # maximum number of global iterations
         S.doplot = False  # set True to plot results after each solution
         S.axplot = []    # plotting axes (for more control of where plots go)
 
         # viscous parameters
-        S.ncrit  = 9.0   # critical amplification factor    
+        S.blmodel = 'nfoil' # 'nfoil': original closures; 'xfoil': exactly those of XFOIL 6.99
+        S.ncrit  = 9.0   # critical amplification factor
         S.Cuq    = 1.0   # scales the uq term in the shear lag equation
         S.Dlr    = 0.9   # wall/wake dissipation length ratio
         S.SlagK  = 5.6   # shear lag constant
+
+        # optional model upgrades for thick airfoils; the defaults are the XFOIL model
+        S.klag     = 'const' # shear lag: 'const' (SlagK), 'rfoil', 'rfoil2025', 'qfoil' (depend on Hk)
+        S.xctwake  = 1.      # multiplies the equilibrium shear stress in the wake (4 in RFOIL)
+        S.lwgap    = 2.5     # length of the dead-air region behind a blunt TE, in base heights
+        S.dragcorr = 0.      # drag correction factor g (Ramanujam et al. 2016), or 'auto'; 0 = none
 
         # initial Ctau after transition
         S.CtauC  = 1.8   # Ctau constant
@@ -193,20 +1689,22 @@ class Param:    # parameters
         S.KTl    = 0.    # Karman-Tsien lambda = Minf^2/(1+KTb)^2
         S.cps    = 0.    # sonic cp
 
-        # station information
-        S.simi   = False # true at a similarity station
-        S.turb   = False # true at a turbulent station
-        S.wake   = False # true at a wake station
-
-        # forced transition x/c locations (1.0 = natural transition only)
+        # forced transition x/c locations (1.0 = natural transition only, 0 = fully turbulent)
+        S.Retrip = 100.  # forced transition acts only where Re_theta is at least this (200 if fully
+                         # turbulent). If a point fails, 200 and 320 are tried; M.glob.retrip: value used
         S.xftu   = 1.0   # upper surface forced transition x/c
         S.xftl   = 1.0   # lower surface forced transition x/c
+
+    def upgrade(S):
+        # model recommended for wind-turbine sections: RFOIL's G-beta constants, shear lag that
+        # depends on Hk, and drag correction.  See the README for the comparison with measurements
+        S.GA, S.GB, S.klag, S.dragcorr = 6.75, 0.83, 'rfoil2025', 'auto'
 
 
 #-------------------------------------------------------------------------------
 class nfoil:
     def __init__(M, coords=None, naca='0012', npanel=199):
-        M.version = '2022-02-22'   # version
+        M.version = '2026-12-27'   # version
         M.geom = Geom()            # geometry
         M.foil = Panel()           # airfoil panels
         M.wake = Panel()           # wake panels
@@ -224,7 +1722,9 @@ class nfoil:
 
     # set operating conditions
     def setoper(M, alpha=None, cl=None, Re=None, Ma=None, visc=None):
-        if alpha is not None: M.oper.alpha = alpha
+        if alpha is not None:
+            M.oper.alpha = alpha
+            if cl is None: M.oper.givencl = False
         if cl is not None: 
             M.oper.cltgt = cl
             M.oper.givencl = True
@@ -237,12 +1737,17 @@ class nfoil:
             if (visc is not M.oper.viscous): clear_solution(M)
             M.oper.viscous = visc
 
+    # solve a sequence of angles of attack; returns a dictionary of arrays
+    def polar(M, alphas, **kw):
+        return solve_polar(M, alphas, **kw)
+
     # solve current point
     def solve(M):
-        if M.oper.viscous:
-            solve_viscous(M)
-        else:
-            solve_inviscid(M)
+        with blas_limit():
+            if M.oper.viscous:
+                solve_viscous(M)
+            else:
+                solve_inviscid(M)
         if (M.param.doplot): plot_results(M)
 
     # geometry functions
@@ -253,10 +1758,6 @@ class nfoil:
     def geom_derotate(M):
         mgeom_derotate(M) # derotate: make chordline horizontal
     
-    # derivative pinging
-    def ping(M):
-        ping_test(M)
-
 
 
 # ============ INPUT, OUTPUT, UTILITY ==============
@@ -266,27 +1767,27 @@ def vprint(param, verb, *args):
     if (verb <= param.verb): print(*args)
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def sind(alpha):
     return np.sin(alpha*np.pi/180.)
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def cosd(alpha):
     return np.cos(alpha*np.pi/180.)
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def norm2(x):
     return np.linalg.norm(x)
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def dist(a,b):
     return np.sqrt(a**2 + b**2)
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def atan2(y, x):
     return np.arctan2(y,x)
 
@@ -390,6 +1891,80 @@ def mplot_boundary_layer(ax, M):
         ax.plot(xzd[0,Is], xzd[1,Is], '-', color=ctype[si], linewidth=2)
 
 #-------------------------------------------------------------------------------
+def boundary_layer(M, side='upper'):
+    # boundary layer of one side, from the leading to the trailing edge
+    # INPUT
+    #   M    : nfoil class with a viscous solution
+    #   side : 'upper' or 'lower'
+    # OUTPUT
+    #   object with arrays x, z, theta, dstar, delta (thickness), Hk, Ret, cf, ue, turb, the unit
+    #   vectors t (along the flow) and n (outwards), 2xn, and xsep, the x at which the
+    #   turbulent layer separates (None if it does not)
+    assert M.oper.viscous and len(M.post.th), 'no viscous solution'
+    up = side == 'upper'; I = np.array(M.vsol.Is[1 if up else 0]); I = I[np.argmin(M.foil.x[0, I]):]
+    p = M.post; B = SimpleNamespace(x=M.foil.x[0, I], z=M.foil.x[1, I], theta=p.th[I], dstar=p.ds[I], Hk=p.Hk[I],
+                                    Ret=p.Ret[I], cf=p.cf[I], ue=p.ue[I], turb=np.asarray(M.vsol.turb)[I].astype(bool))
+    B.delta = np.minimum(B.theta*(3.15+1.72/(B.Hk-1))+B.dstar, 12*B.theta)
+    t = M.foil.t[:, I]; t = t/np.hypot(*t); B.n = np.array([-t[1], t[0]]); B.t = t if up else -t
+    k = np.flatnonzero(B.turb[:-1] & (B.cf[:-1] > 0) & (B.cf[1:] <= 0))
+    B.xsep = float(np.interp(0, [B.cf[k[0]+1], B.cf[k[0]]], [B.x[k[0]+1], B.x[k[0]]])) if len(k) else None
+    return B
+
+
+#-------------------------------------------------------------------------------
+def velocity_profile(Hk, Ret, cf):
+    # turbulent velocity profile with a given shape parameter, Re_theta and cf (based on ue).
+    # The method does not compute it: it is that of Swafford (AIAA J. 21, 1983), with the two
+    # constants of its outer part that give the displacement and momentum thicknesses
+    # OUTPUT: y/theta, u/ue (None if there is no solution)
+    y = np.append(0, np.geomspace(1e-4, 80, 900)); ly = np.log(np.maximum(y, 1e-99))
+    ut = np.sqrt(abs(cf)/2); wall = np.sign(cf)*ut/0.09
+    def u(q):
+        outer = np.sqrt(np.tanh(np.exp(np.minimum(np.exp(min(q[1], 5.))*(ly-q[0]), 3.))))     # tanh((y/a)^b)^(1/2)
+        return wall*np.arctan(0.09*Ret*ut*y)+(1-wall*np.pi/2)*outer
+    def error(q): return trapezoid(1-u(q), y)-Hk, trapezoid(u(q)*(1-u(q)), y)-1
+    q, info, ok, _ = fsolve(error, (log(Hk+2), log(3)), full_output=True)
+    return y, u(q) if ok == 1 and np.abs(error(q)).max() < 1e-6 else None
+
+
+#-------------------------------------------------------------------------------
+def plot_profiles(ax, M, side='upper', stations=(0.2, 0.35, 0.5, 0.62, 0.73, 0.82, 0.91, 1), scale=0.075):
+    # draws the airfoil with the edge of the boundary layer, delta* and velocity profiles.
+    # The profiles are assumed, not computed: see velocity_profile
+    # INPUT
+    #   ax, M    : axes and nfoil class with a viscous solution
+    #   side     : 'upper' or 'lower'
+    #   stations : x/c of the profiles.  Those in laminar flow are not drawn
+    #   scale    : length of u = ue, in chords
+    B = boundary_layer(M, side); c = M.geom.chord; xz = np.array([B.x, B.z]); x0 = M.foil.x[0].min()
+    ax.fill(*M.foil.x, color='0.85', ec='k', lw=0.8)
+    edge = xz+B.n*B.delta
+    ax.plot(*edge, '-', color='C0', label=r'$\delta$')
+    ax.plot(*(xz+B.n*B.dstar), '--', color='C2', label=r'$\delta^*$')
+    label = r'$u$ (assumed)'
+    for s in stations:
+        k = np.argmin(abs(B.x-x0-s*c))
+        if not B.turb[k]: continue
+        y, u = velocity_profile(B.Hk[k], B.Ret[k], B.cf[k]*(M.param.Vinf/B.ue[k])**2)
+        if u is None: continue
+        m = y*B.theta[k] <= B.delta[k]; y = y[m]
+        foot = xz[:, [k]]+B.n[:, [k]]*B.theta[k]*y; vel = scale*c*B.t[:, [k]]*u[m]
+        ax.plot(*foot, 'k-', lw=0.5); ax.plot(*(foot+vel), '-', color='C1', lw=1.2, label=label); label = None
+        j = [np.argmin(abs(y-h)) for h in np.linspace(0.08, 1, 7)*y[-1]]
+        ax.quiver(*foot[:, j], *vel[:, j], angles='xy', scale_units='xy', scale=1, width=0.0012,
+                  headwidth=5, headlength=6, color='C1')
+    lo, hi = min(M.foil.x[1].min(), edge[1].min())-0.04*c, max(M.foil.x[1].max(), edge[1].max())+0.04*c
+    if B.xsep is not None:                     # the label goes on the other side of the airfoil
+        up = side == 'upper'; O = boundary_layer(M, 'lower' if up else 'upper'); d = -0.05*c if up else 0.05*c
+        zt = np.interp(B.xsep, O.x, O.z+O.n[1]*O.delta)+d; lo, hi = min(lo, zt-0.05*c), max(hi, zt+0.05*c)
+        ax.annotate('separation', (B.xsep, np.interp(B.xsep, B.x, B.z)), (B.xsep, zt), fontsize='small',
+                    ha='center', va='center', arrowprops={'arrowstyle': '->', 'lw': 0.7})
+    ax.set(xlabel='$x/c$' if c == 1 else '$x$', ylabel='$z/c$' if c == 1 else '$z$', aspect='equal',
+           xlim=(x0-0.03*c, x0+1.13*c), ylim=(lo, hi))
+    for a in (ax.xaxis, ax.yaxis): a.set_major_locator(plt.MultipleLocator(0.1*c))     # square grid
+
+
+#-------------------------------------------------------------------------------
 def plot_results(M):
     # makes a summary results plot with cp, airfoil, BL delta, outputs
     # INPUT
@@ -427,7 +2002,7 @@ def plot_results(M):
 
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def _calc_force_inviscid_jit(foil_x, cp, cp_ue, xref, alpha, chord, N):
     sa = np.sin(alpha * np.pi / 180.0)
     ca = np.cos(alpha * np.pi / 180.0)
@@ -467,69 +2042,90 @@ def calc_force(M):
     # DETAILS
     #   lift/moment are computed from a panel pressure integration
     #   the cp distribution is stored as well
-  
-    chord = M.geom.chord; xref = M.geom.xref  # chord and ref moment point 
+
+    chord = M.geom.chord; xref = M.geom.xref  # chord and ref moment point
     Vinf = M.param.Vinf; rho = M.oper.rho; alpha = M.oper.alpha
     qinf = 0.5*rho*Vinf**2  # dynamic pressure
     N = M.foil.N  # number of points on the airfoil
-  
+
     # calculate the pressure coefficient at each node
-    bl_param_main = make_bl_param(M.param)
-    ue = M.glob.U[3,:] if M.oper.viscous else get_ueinv(M)
-    cp, cp_ue = get_cp(ue, bl_param_main); M.post.cp = cp
-    M.post.cpi, cpi_ue = get_cp(get_ueinv(M), bl_param_main)  # inviscid cp
+    K = (Vinf, M.param.Minf, M.param.KTl, M.param.KTb)
+    uei = get_ueinv(M)
+    ue = M.glob.U[3,:] if M.oper.viscous else uei
+    cp, cp_ue = get_cp(ue, *K); M.post.cp = cp
+    M.post.cpi, _ = get_cp(uei, *K)  # inviscid cp
 
-
-    # lift, moment, near-field pressure cd coefficients by cp integration  
-    cl, cm, cdpi, cl_alpha, cl_ue = _calc_force_inviscid_jit(
+    # lift, moment, near-field pressure cd coefficients by cp integration
+    M.post.cl, M.post.cm, M.post.cdpi, M.post.cl_alpha, M.post.cl_ue = _calc_force_inviscid_jit(
         M.foil.x, cp, cp_ue, xref, alpha, chord, N)
-    M.post.cl, M.post.cl_ue, M.post.cl_alpha = cl, cl_ue, cl_alpha
-    M.post.cm, M.post.cdpi = cm, cdpi
 
-  
     # viscous contributions
     cd, cdf = 0, 0
     if (M.oper.viscous):
-        bl_param = make_bl_param(M.param)
         # Squire-Young relation for total drag (extrapolates theta from end of wake)
-        iw = M.vsol.Is[2][-1] # station at the end of the wake
-        U = M.glob.U[:,iw]
-        H, H_U = get_H(U)
-        uk, uk_ue = get_uk(U[3], bl_param)
-        cd = 2.0*U[0]*(uk/Vinf)**((5.0+H)/2.0)
-        M.post.cd_U = 2.0*U[0]*(uk/Vinf)**((5.0+H)/2.0)*np.log(uk/Vinf)*0.5*H_U
-        M.post.cd_U[0] += 2.0*(uk/Vinf)**((5.0+H)/2.0)
-        M.post.cd_U[3] += 2.0*U[0]*(5.0+H)/2.0*(uk/Vinf)**((3.0+H)/2.0)*(1.0/Vinf)*uk_ue
-    
+        th, ds, _, uw = M.glob.U[:,M.vsol.Is[2][-1]] # state at the end of the wake
+        uk = get_uk(uw, *K[:3])
+        r = uk/Vinf; V = secondary(M); g = drag_factor(M); thinf = th
+        if g > 0. and r < 1.:
+            # momentum thickness referred to Vinf instead of ue (eqs. 7-10 of the same paper):
+            # with H1 = (delta-ds)/th, thinf/th = r*H1 - r^2*(H1-1), and H1 scaled by g
+            H1 = 3.15 + 1.72/(max(V[HK][-1], 1.001)-1.)
+            thinf = th*(1. + (1.-r)*(r*(g*H1-1.)-1.))
+        cd = 2.0*thinf/chord*r**((5.0+ds/th)/2.0)
         # skin friction drag
+        t = np.array([cosd(alpha), sind(alpha)])
+        uk = V[UK]
+        tau = 0.5*density(M, V[M2])*V[CF]*uk**2
         Df = 0.
         for si in range(2):
-            Is = M.vsol.Is[si]  # surface point indices
-            param = build_param(M, si) # get parameter structure
-            bl_param_si = make_bl_param(param)
-            station_param(M, param, Is[0])
-            cf1 = 0.0 # first cf value
-            ue1 = 0.0
-            rho1 = rho
-            x1 = M.isol.xstag;
-            for i in range(len(Is)):
-                station_param(M, param, Is[i])
-                cf2, cf2_U = get_cf(M.glob.U[:,Is[i]], bl_param_si) # get cf value
-                ue2, ue2_ue = get_uk(M.glob.U[3,Is[i]], bl_param_si)
-                rho2, rho2_U = get_rho(M.glob.U[:,Is[i]], bl_param_si)
-                x2 = M.foil.x[:,Is[i]]; dxv = x2 - x1
-                dx = dxv[0]*cosd(alpha) + dxv[1]*sind(alpha)
-                Df += 0.25*(rho1*cf1*ue1**2 + rho2*cf2*ue2**2)*dx
-                cf1 = cf2; ue1 = ue2; x1 = x2; rho1 = rho2
+            Is = np.array(M.vsol.Is[si])
+            x = np.vstack((M.isol.xstag, M.foil.x[:,Is].T)) @ t
+            tw = np.r_[0., tau[Is]]
+            Df += 0.5*np.sum((tw[1:]+tw[:-1])*np.diff(x))
         cdf = Df/(qinf*chord)
 
     # store results
     M.post.cd, M.post.cdf, M.post.cdp = cd, cdf, cd-cdf
 
     # print out current values
-    s = '  alpha=%.2fdeg, cl=%.6f, cm=%.6f, cdpi=%.6f, cd=%.6f, cdf=%.6f, cdp=%.6f'%(
-        M.oper.alpha, M.post.cl, M.post.cm, M.post.cdpi, M.post.cd, M.post.cdf, M.post.cdp)
-    vprint(M.param, 1, s)
+    vprint(M.param, 1, '  alpha=%.2fdeg, cl=%.6f, cm=%.6f, cdpi=%.6f, cd=%.6f, cdf=%.6f, cdp=%.6f'%(
+        M.oper.alpha, M.post.cl, M.post.cm, M.post.cdpi, M.post.cd, M.post.cdf, M.post.cdp))
+
+
+#-------------------------------------------------------------------------------
+@njit(cache=True)
+def _secondary(U, wgap, turb, N, P):
+    n = U.shape[1]; V = np.zeros((NV,5)); out = np.zeros((NV,n))
+    for j in range(n):
+        g = wgap[j-N] if j >= N else 0.
+        blvar(V, U[0,j], U[1,j]-g, U[2,j], U[3,j], turb[j], j >= N, P)
+        out[:,j] = V[:,0]
+        # report the actual (unlimited) shape parameter
+        kinematics(V, U[0,j], U[1,j]-g, U[3,j], j >= N, P)
+        out[HK,j] = V[HK,0]
+    return out
+
+def secondary(M):
+    # secondary boundary-layer variables at all nodes; rows as indexed by HK, RET...
+    return _secondary(M.glob.U, M.vsol.wgap, M.vsol.turb.astype(bool), M.foil.N, param_vector(M))
+
+def density(M, M2):
+    g1 = M.param.gam-1
+    return M.param.rho0/(1+0.5*g1*M2)**(1/g1)
+
+#-------------------------------------------------------------------------------
+def get_cp(u, Vinf, Minf, KTl, KTb):
+    # pressure coefficient (Karman-Tsien) and its derivative w.r.t. u
+    cp = 1.0 - (u/Vinf)**2; cp_u = -2.0*u/Vinf**2
+    if Minf > 0.0:
+        c = 0.5*KTl*(1.0+KTb); den = KTb + c*cp
+        cp = cp/den; cp_u = cp_u*(1.0-cp*c)/den
+    return cp, cp_u
+
+#-------------------------------------------------------------------------------
+def get_uk(u, Vinf, Minf, KTl):
+    # Karman-Tsien corrected speed
+    return u*(1.0-KTl)/(1.0-KTl*(u/Vinf)**2) if Minf > 0.0 else u
 
 
 #-------------------------------------------------------------------------------
@@ -541,34 +2137,19 @@ def get_distributions(M):
     #   M.post : distribution quantities calculated
     # DETAILS
     #   Relevant for viscous solutions
-  
+
     assert M.glob.U is not None, 'no global solution'
-  
-    # quantities already in the global state
+    p = M.param
     M.post.th = M.glob.U[0,:].copy()   # theta
     M.post.ds = M.glob.U[1,:].copy()   # delta*
     M.post.sa = M.glob.U[2,:].copy()   # amp or ctau
-    bl_param_main = make_bl_param(M.param)
-    M.post.ue, uk_ue = get_uk(M.glob.U[3,:], bl_param_main)  # compressible edge velocity 
-    M.post.uei = get_ueinv(M)  # compressible inviscid edge velocity
-  
-    # derived viscous quantities
-    N = M.glob.Nsys; cf = np.zeros(N); Ret = np.zeros(N); Hk = np.zeros(N)
-    for si in range(3):   # loop over surfaces
-        Is = M.vsol.Is[si]  # surface point indices
-        param = build_param(M, si)  # get parameter structure
-        bl_param_si = make_bl_param(param)
-        for i in range(len(Is)):  # loop over points
-            j = Is[i]; Uj = M.glob.U[:,j]
-            station_param(M, param, j)
-            bl_param_si_inner = make_bl_param(param) # Update for possible x-dep
-            uk, uk_ue = get_uk(Uj[3], bl_param_si_inner) # corrected edge speed
-            cfloc, cf_u = get_cf(Uj, bl_param_si_inner)  # local skin friction coefficient
-            cf[j] = cfloc * uk*uk/(param.Vinf*param.Vinf)  # free-stream-based cf
-            Ret[j], Ret_U = get_Ret(Uj, bl_param_si_inner)  # Re_theta
-            Hk[j], Hk_U = get_Hk(Uj, bl_param_si_inner)  # kinematic shape factor
+    V = secondary(M)
+    M.post.ue = V[UK].copy()  # compressible edge velocity
+    M.post.uei = get_ueinv(M)      # inviscid edge velocity
+    M.post.cf = V[CF]*(V[UK]/p.Vinf)**2  # free-stream-based cf
+    M.post.Ret = V[RET].copy()  # Re_theta
+    M.post.Hk = V[HK].copy()    # kinematic shape factor
 
-    M.post.cf, M.post.Ret, M.post.Hk = cf, Ret, Hk
 
 
 # ============ INVISCID FUNCTIONS ==============
@@ -595,25 +2176,44 @@ def clear_solution(M):
 
 #-------------------------------------------------------------------------------
 def solve_inviscid(M):
-    # solves the inviscid system, rebuilds 0,90deg solutions
+    # solves the inviscid system; the 0,90deg solutions are kept while the geometry is the same
     # INPUT
     #   M : nfoil structure
     # OUTPUT
     #   inviscid vorticity distribution is computed
-    # DETAILS
-    #   Uses the angle of attack in M.oper.gamma
-    #   Also initializes thermo variables for normalization
 
     assert M.foil.N>0, 'No panels'
     M.oper.viscous = False
     init_thermo(M)
-    M.isol.sgnue = np.ones(M.foil.N)  # do not distinguish sign of ue if inviscid
     build_gamma(M, M.oper.alpha)
-    #if (M.oper.givencl): cltrim_inviscid(M)
+    if M.oper.givencl: cltrim_inviscid(M)
+    M.isol.sgnue = np.ones(M.foil.N)  # do not distinguish sign of ue if inviscid
     calc_force(M)
-    M.glob.conv = True; # no coupled system ... convergence is guaranteed
+    M.glob.conv = True # no coupled system ... convergence is guaranteed
 
+#-------------------------------------------------------------------------------
+def cltrim_inviscid(M):
+    # trims the angle of attack to match the target cl, inviscid flow
+    sgn, M.isol.sgnue = M.isol.sgnue, np.ones(M.foil.N)
+    P = param_vector(M)
+    for it in range(30):
+        q = M.isol.gam
+        cp, cp_ue = get_cp(q, M.param.Vinf, M.param.Minf, M.param.KTl, M.param.KTb)
+        cl, _, _, cl_a, cl_ue = _calc_force_inviscid_jit(M.foil.x, cp, cp_ue, M.geom.xref,
+                                                         M.oper.alpha, M.geom.chord, M.foil.N)
+        if abs(cl-M.oper.cltgt) < 1e-10: break
+        a = M.oper.alpha
+        q_a = (-M.isol.gamref[:,0]*sind(a) + M.isol.gamref[:,1]*cosd(a))*pi/180
+        da = (M.oper.cltgt-cl)/(cl_a + cl_ue @ q_a)
+        M.oper.alpha += min(max(da, -5.), 5.)
+        set_gam(M)
+    M.isol.sgnue = sgn
 
+#-------------------------------------------------------------------------------
+def set_gam(M):
+    # combines the 0,90deg vortex strengths for the current angle of attack
+    a = M.oper.alpha
+    M.isol.gam = M.isol.gamref[:,0]*cosd(a) + M.isol.gamref[:,1]*sind(a)
 
 #-------------------------------------------------------------------------------
 def get_ueinv(M):
@@ -638,61 +2238,6 @@ def get_ueinv(M):
     return ueinv.transpose()
 
 #-------------------------------------------------------------------------------
-def get_ueinvref(M):
-    # computes 0,90deg inviscid tangential velocities at every node
-    # INPUT
-    #   M : nfoil structure
-    # OUTPUT
-    #   ueinvref : 0,90 inviscid tangential velocity at all points (N+Nw)x2
-    # DETAILS
-    #   Uses gamref for the airfoil, uewiref for the wake (if exists)
-  
-    assert len(M.isol.gam) > 0, 'No inviscid solution'  
-    uearef = M.isol.gamref * M.isol.sgnue[:, np.newaxis]
-    if (M.oper.viscous) and (M.wake.N > 0):
-        uewref = M.isol.uewiref; # wake
-        uewref[0,:] = uearef[-1,:]; # continuity of upper surface and wake
-    else:
-        uewref = np.array([])
-    ueinvref = np.vstack((uearef, uewref))
-    return ueinvref
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True, parallel=True)
-def build_AIC_rhs_numba(X, tcp, tdp):
-    N = X.shape[1]
-    A = np.zeros((N+1, N+1))
-    rhs = np.zeros((N+1, 2))
-    
-    for i in prange(N):
-        xi = X[:, i]
-        for j in range(N-1):
-            Xj = X[:, slice(j, j+2)]
-            aij, bij = panel_linvortex_stream(Xj, xi)
-            A[i, j] += aij
-            A[i, j+1] += bij
-        A[i, N] = -1.0
-        
-        # right-hand sides
-        rhs[i, 0] = -xi[1]
-        rhs[i, 1] = xi[0]
-        
-        # TE source influence
-        Xte = np.empty((2, 2))
-        Xte[:, 0] = X[:, N-1]
-        Xte[:, 1] = X[:, 0]
-        a = panel_constsource_stream(Xte, xi)
-        A[i, 0] += -a * (0.5 * tcp)
-        A[i, N-1] += a * (0.5 * tcp)
-        
-        # TE vortex panel
-        a_te_v, b_te_v = panel_linvortex_stream(Xte, xi)
-        A[i, 0] += -(a_te_v + b_te_v) * (-0.5 * tdp)
-        A[i, N-1] += (a_te_v + b_te_v) * (-0.5 * tdp)
-        
-    return A, rhs
-
-#-------------------------------------------------------------------------------
 def build_gamma(M, alpha):
     # builds and solves the inviscid linear system for alpha=0,90,input
     # INPUT
@@ -701,96 +2246,43 @@ def build_gamma(M, alpha):
     # OUTPUT
     #   M.isol.gamref : 0,90deg vorticity distributions at each node (Nx2)
     #   M.isol.gam    : gamma for the particular input angle, alpha
-    #   M.isol.AIC    : aerodynamic influence coefficient matrix, filled in
+    #   M.isol.AIC,LU : aerodynamic influence coefficient matrix and its factorization
     # DETAILS
     #   Uses streamfunction approach: constant psi at each node
     #   Continuous linear vorticity distribution on the airfoil panels
     #   Enforces the Kutta condition at the TE
     #   Accounts for TE gap through const source/vorticity panels
-    #   Accounts for sharp TE through gamma extrapolation
+    #   Accounts for sharp TE through a zero internal velocity condition on the bisector
+    #   Everything but gam depends on the geometry only and is computed once
 
-    N = M.foil.N              # number of points  
-    t,hTE,dtdx,tcp,tdp = TE_info(M.foil.x) # trailing-edge info
-    nogap = (abs(hTE) < 1e-10*M.geom.chord) # indicates no TE gap
-  
-    vprint(M.param,1, '\n <<< Solving the inviscid problem >>> \n')
-  
-    # Build influence matrix and rhs using numba
-    A, rhs = build_AIC_rhs_numba(M.foil.x, tcp, tdp)
-  
-    # special Nth equation (extrapolation of gamma differences) if no gap
-    if (nogap):
-        A[N-1,:] = 0
-        A[N-1,[0,1,2,N-3,N-2,N-1]] = [1,-2,1,-1,2,-1]
-
-    # Kutta condition
-    A[N,  0] = 1
-    A[N,N-1] = 1
-
-    # Solve system for unknown vortex strengths
-    M.isol.AIC = A
-    g = np.linalg.solve(M.isol.AIC, rhs)
-
-    M.isol.gamref = g[0:N,:] # last value is surf streamfunction
-    M.isol.gam = M.isol.gamref[:,0]*cosd(alpha) + M.isol.gamref[:,1]*sind(alpha);
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def inviscid_velocity(X, G, Vinf, alpha, x, dolin):
-    # returns inviscid velocity at x due to gamma (G) on panels X, and Vinf
-    # INPUT
-    #   X     : coordinates of N panel nodes (N-1 panels) (Nx2)
-    #   G     : vector of gamma values at each airfoil node (Nx1)
-    #   Vinf  : freestream speed magnitude
-    #   alpha : angle of attack (degrees)
-    #   x     : location of point at which velocity vector is desired  
-    #   dolin : True to also return linearization
-    # OUTPUT
-    #   V    : velocity at the desired point (2x1)
-    #   V_G  : (optional) linearization of V w.r.t. G, (2xN)
-    # DETAILS
-    #   Uses linear vortex panels on the airfoil
-    #   Accounts for TE const source/vortex panel
-    #   Includes the freestream contribution
-  
-    N = X.shape[1]   # number of points  
-    V = np.zeros(2)   # velocity
-    if (dolin): V_G = np.zeros((2,N))
-    t,hTE,dtdx,tcp,tdp = TE_info(X) # trailing-edge info
-    # assume x is not a midpoint of a panel (can check for this)
-    for j in range(N-1):        # loop over panels
-        a, b = panel_linvortex_velocity(X[:, j:j+2], x, False)
-        V += a*G[j] + b*G[j+1]
-        if dolin: 
-            V_G[:,j] += a
-            V_G[:,j+1] += b
-    # TE source influence
-    a = panel_constsource_velocity(np.array([[X[0,N-1],X[0,0]], [X[1,N-1],X[1,0]]]), x)
-    f1, f2 = a*(-0.5*tcp), a*0.5*tcp
-    V += f1*G[0] + f2*G[N-1]
-    if dolin: 
-        V_G[:,0] += f1
-        V_G[:,N-1] += f2
-    # TE vortex influence
-    a, b = panel_linvortex_velocity(np.array([[X[0,N-1],X[0,0]], [X[1,N-1],X[1,0]]]), x, False)
-    f1, f2 = (a+b)*(0.5*tdp), (a+b)*(-0.5*tdp)
-    V += f1*G[0] + f2*G[N-1]
-    if dolin:
-        V_G[:,0] += f1
-        V_G[:,N-1] += f2
-    # freestream influence
-    V += Vinf*np.array([cosd(alpha), sind(alpha)])
-    if dolin:
-        return V, V_G
-    else:
-        return V, np.zeros((2,N))
+    if M.isol.LU is None:
+        vprint(M.param,1, '\n <<< Solving the inviscid problem >>> \n')
+        N, X = M.foil.N, M.foil.x
+        t,hTE,dtdx,tcp,tdp = TE_info(X) # trailing-edge info
+        nogap = (abs(hTE) < 1e-10*M.geom.chord) # indicates no TE gap
+        A, B = airfoil_influence(X, tcp, tdp)
+        rhs = np.zeros((N+1,2)); rhs[:N,0] = -X[1,:]; rhs[:N,1] = X[0,:]
+        # sharp TE: the first and last nodes coincide, and so do their equations.  As in XFOIL,
+        # replace the last one by zero internal velocity on the bisector, just inside the TE
+        if (nogap):
+            ds = min(norm2(X[:,1]-X[:,0]), norm2(X[:,-1]-X[:,-2]))
+            M.isol.bis = np.r_[0.5*(X[:,0]+X[:,-1]) - 0.1*ds*t, t]
+            a, B[N-1,:] = sharp_te_rows(X, *M.isol.bis)
+            A[N-1,:] = np.r_[a, 0.]; rhs[N-1,:] = -t
+        # Kutta condition
+        A[N,  0] = 1
+        A[N,N-1] = 1
+        # Solve system for unknown vortex strengths
+        M.isol.AIC, M.isol.LU, M.isol.nogap = A, lu_factor(A), nogap
+        g = lu_solve(M.isol.LU, np.hstack((rhs, -B)))
+        M.isol.gamref = g[:N,:2].copy() # last value is surf streamfunction
+        M.isol.Bp = g[:N,2:]
+    set_gam(M)
 
 
 #-------------------------------------------------------------------------------
 def build_wake(M):
-    # builds wake panels from the inviscid solution
+    # builds wake panels from the inviscid solution, and the influence of all sources
     # INPUT
     #   M     : nfoil class with a valid inviscid solution (gam)
     # OUTPUT
@@ -798,105 +2290,81 @@ def build_wake(M):
     #   M.wake.x  : coordinates of the wake points (2xNw)
     #   M.wake.s  : s-values of wake points (continuation of airfoil) (1xNw)
     #   M.wake.t  : tangent vectors at wake points (2xNw)
+    #   M.vsol.ue_mu : d(ue)/d(mass), unsigned ue and mass
     # DETAILS
-    #   Constructs the wake path through repeated calls to inviscid_velocity
-    #   Uses a predictor-corrector method
+    #   Constructs the wake path with a predictor-corrector method
     #   Point spacing is geometric; prescribed wake length and number of points
+    #   airfoil panel sources are constant strength; wake panel sources are two-piece linear
 
-    assert len(M.isol.gam) > 0, 'No inviscid solution'
-    N = M.foil.N  # number of points on the airfoil
-    Vinf = M.oper.Vinf    # freestream speed
+    N, X, S = M.foil.N, M.foil.x, M.foil.s
+    chord, Vinf, alpha = M.geom.chord, M.oper.Vinf, M.oper.alpha
     Nw = int(np.ceil(N/10 + 10*M.geom.wakelen)) # number of points on wake
-    S = M.foil.s   # airfoil S values
+    t,hTE,dtdx,tcp,tdp = TE_info(X)
     ds1 = 0.5*(S[1]-S[0] + S[N-1]-S[N-2])  # first nominal wake panel size
-    sv = space_geom(ds1, M.geom.wakelen*M.geom.chord, Nw) # geometrically-spaced points
-    xyw = np.zeros([2,Nw]); tw = xyw.copy()  # arrays of x,y points and tangents on wake
-    xy1, xyN = M.foil.x[:,0], M.foil.x[:,N-1] # airfoil TE points
-    xyte = 0.5*(xy1 + xyN)  # TE midpoint
-    n = xyN-xy1; t = np.array([n[1], -n[0]]) # normal and tangent
-    assert t[0] > 0, 'Wrong wake direction; ensure airfoil points are CCW'
-    xyw[:,0] = xyte + 1e-5*t*M.geom.chord  # first wake point, just behind TE
-    sw = S[N-1] + sv  # s-values on wake, measured as continuation of the airfoil
-  
-    # loop over rest of wake
-    for i in range(Nw-1):
-        v1, _ = inviscid_velocity(M.foil.x, M.isol.gam, Vinf, M.oper.alpha, xyw[:,i], False)
-        v1 = v1/norm2(v1); tw[:,i] = v1; # normalized
-        xyw[:,i+1] = xyw[:,i] + (sv[i+1]-sv[i])*v1; # forward Euler (predictor) step
-        v2, _ = inviscid_velocity(M.foil.x, M.isol.gam, Vinf, M.oper.alpha, xyw[:,i+1], False);
-        v2 = v2/norm2(v2); tw[:,i+1] = v2; # normalized
-        xyw[:,i+1] = xyw[:,i] + (sv[i+1]-sv[i])*0.5*(v1+v2); # corrector step
-        
-    # determine inviscid ue in the wake, and 0,90deg ref ue too
-    uewi = np.zeros([Nw,1]); uewiref = np.zeros([Nw,2])
-    for i in range(Nw):
-        v = inviscid_velocity(M.foil.x, M.isol.gam, Vinf, M.oper.alpha, xyw[:,i], False)
-        uewi[i] = np.dot(v[0] if isinstance(v, tuple) else v, tw[:,i])
-        v = inviscid_velocity(M.foil.x, M.isol.gamref[:,0], Vinf, 0, xyw[:,i], False)
-        uewiref[i,0] = np.dot(v[0] if isinstance(v, tuple) else v, tw[:,i])
-        v = inviscid_velocity(M.foil.x, M.isol.gamref[:,1], Vinf, 90, xyw[:,i], False)
-        uewiref[i,1] = np.dot(v[0] if isinstance(v, tuple) else v, tw[:,i])
-  
-    # set values
+    sv = space_geom(ds1, M.geom.wakelen*chord, Nw) # geometrically-spaced points
+    xy1, xyN = X[:,0], X[:,N-1] # airfoil TE points
+    n = xyN-xy1; tw = np.array([n[1], -n[0]]) # normal and tangent
+    if M.isol.nogap: tw = t
+    assert tw[0] > 0, 'Wrong wake direction; ensure airfoil points are CCW'
+    x0 = 0.5*(xy1 + xyN) + 1e-5*tw*chord  # first wake point, just behind TE
+    ca, sa = cosd(alpha), sind(alpha)
+    M.wake.x, M.wake.t, Cgam = trace_wake(X, M.isol.gam, tcp, tdp, Vinf*ca, Vinf*sa,
+                                               x0[0], x0[1], sv)
     M.wake.N = Nw
-    M.wake.x = xyw
-    M.wake.s = sw
-    M.wake.t = tw
-    M.isol.uewi = uewi
-    M.isol.uewiref = uewiref
+    M.wake.s = S[N-1] + sv  # s-values on wake, measured as continuation of the airfoil
+    # inviscid ue in the wake at 0,90deg
+    M.isol.uewiref = Cgam @ M.isol.gamref + Vinf*M.wake.t.T
+    M.isol.uewi = M.isol.uewiref @ np.array([ca, sa])
+    M.isol.alpha_wake, M.isol.wakelen = alpha, M.geom.wakelen
 
-  
+    # ue_sigma = d(unsigned ue)/d(source) [(N+Nw) x (N+Nw-2)]
+    Bw = wake_source_stream(X, M.wake.x)
+    if M.isol.nogap: Bw[N-1,:] = sharp_te_wake_row(M.wake.x, *M.isol.bis)
+    Bp = np.hstack((M.isol.Bp, -lu_solve(M.isol.LU, Bw)[:N,:]))
+    Dw = Cgam @ Bp + wake_source_velocity(X, M.wake.x, M.wake.t)
+    Dw[0,:] = Bp[-1,:]  # ensure first wake point has same ue as TE
+    ue_sigma = np.vstack((Bp, Dw))
+    # ue_mu = ue_sigma * d(source)/d(mass), source = dm/ds on each panel
+    sa, sw = np.diff(S), np.diff(sv)
+    M.vsol.dsource = (sa, sw)
+    F = ue_sigma/np.r_[sa, sw]
+    D = np.zeros((N+Nw, N+Nw))
+    D[:,:N-1] -= F[:,:N-1];   D[:,1:N] += F[:,:N-1]
+    D[:,N:-1] -= F[:,N-1:];   D[:,N+1:] += F[:,N-1:]
+    M.vsol.ue_mu = D
+
+
+#-------------------------------------------------------------------------------
+def set_stag(M, Istag, u0, u1):
+    # sets the stagnation point between nodes Istag and Istag+1, where the (positive)
+    # edge velocities are u0 and u1, and all quantities that depend on it
+    # OUTPUT
+    #   M.isol.sstag, xstag : stagnation point location
+    #   M.isol.sstag_ue     : linearization of sstag w.r.t. u0,u1
+    #   M.isol.Istag, sgnue : adjacent nodes, sign of ue w.r.t. clockwise velocity
+    #   M.isol.xi           : distance from the stagnation point
+    #   M.vsol.Is           : node indices of the lower, upper, wake surfaces
+    N, S = M.foil.N, M.foil.s
+    I = [Istag, Istag+1]
+    if I != M.isol.Istag or len(M.vsol.sgn) != N+M.wake.N:
+        M.isol.Istag = I
+        M.isol.sgnue = np.where(np.arange(N) <= Istag, -1., 1.)
+        M.vsol.sgn = np.concatenate((M.isol.sgnue, np.ones(M.wake.N)))
+        M.vsol.Is = [range(Istag,-1,-1), range(Istag+1,N), range(N,N+M.wake.N)]
+    den = u0+u1; w1, w2 = u1/den, u0/den
+    M.isol.sstag = w1*S[I[0]] + w2*S[I[1]]
+    M.isol.xstag = w1*M.foil.x[:,I[0]] + w2*M.foil.x[:,I[1]]
+    M.isol.sstag_ue = np.array([u1, -u0])*(S[I[1]]-S[I[0]])/(den*den)
+    M.isol.xi = np.concatenate((abs(S-M.isol.sstag), M.wake.s-M.isol.sstag))
+
+
 #-------------------------------------------------------------------------------
 def stagpoint_find(M):
     # finds the LE stagnation point on the airfoil (using inviscid solution)
-    # INPUTS
-    #   M  : nfoil class with inviscid solution, gam
-    # OUTPUTS
-    #   M.isol.sstag   : scalar containing s value of stagnation point
-    #   M.isol.sstag_g : linearization of sstag w.r.t gamma (1xN)
-    #   M.isol.Istag   : [i,i+1] node indices before/after stagnation (1x2)
-    #   M.isol.sgnue   : sign conversion from CW to tangential velocity (1xN)
-    #   M.isol.xi      : distance from stagnation point at each node (1xN)
-
-    assert len(M.isol.gam) > 0, 'No inviscid solution'
-    N = M.foil.N   # number of points on the airfoil
-    for j in range(N):
-        if (M.isol.gam[j] > 0): break
-    assert (j<N-1), 'no stagnation point'
-    I = [j-1,j]
-    G = M.isol.gam[I]; S = M.foil.s[I]
-    M.isol.Istag = I;  # indices of neighboring gammas
-    den = (G[1]-G[0]); w1 = G[1]/den; w2 = -G[0]/den
-    M.isol.sstag = w1*S[0] + w2*S[1]  # s location
-    M.isol.xstag = M.foil.x[:,j-1]*w1 + M.foil.x[:,j]*w2  # x location
-    st_g1 = G[1]*(S[0]-S[1])/(den*den)
-    M.isol.sstag_g = np.array([st_g1, -st_g1])
-    sgnue = -1*np.ones(N)  # upper/lower surface sign
-    for i in range(j,N): sgnue[i] = 1
-    M.isol.sgnue = sgnue
-    M.isol.xi = np.concatenate((abs(M.foil.s-M.isol.sstag), M.wake.s-M.isol.sstag))
-
-
-#-------------------------------------------------------------------------------
-def rebuild_isol(M):
-    # rebuilds inviscid solution, after an angle of attack change
-    # INPUT
-    #   M     : nfoil class with inviscid reference solution and angle of attack
-    # OUTPUT
-    #   M.isol.gam : correct combination of reference gammas
-    #   New stagnation point location if inviscid
-    #   New wake and source influence matrix if viscous
-
-    assert len(M.isol.gam) > 0, 'No inviscid solution'
-    vprint(M.param,2, '\n  Rebuilding the inviscid solution.')
-    alpha = M.oper.alpha
-    M.isol.gam = M.isol.gamref[:,0]*cosd(alpha) + M.isol.gamref[:,1]*sind(alpha)
-    if (not M.oper.viscous):
-        stagpoint_find(M) # viscous stag point movement is handled separately
-    elif (M.oper.redowake):
-        build_wake(M)
-        identify_surfaces(M)
-        calc_ue_m(M) # rebuild matrices due to changed wake geometry
+    g = M.isol.gam
+    j = np.argmax(g > 0)
+    assert 1 < j < M.foil.N-2, 'no stagnation point'
+    set_stag(M, j-1, max(-g[j-1], 1e-6), max(g[j], 1e-6))
 
 
 # ============ PANELING  ==============
@@ -925,7 +2393,7 @@ def make_panels(M, npanel, stgt):
 
 
 #-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def TE_info(X):
     # returns trailing-edge information for an airfoil with node coords X
     # INPUT
@@ -957,426 +2425,6 @@ def TE_info(X):
 
     return t, hTE, dtdx, tcp, tdp
 
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_info(Xj, xi):
-    # calculates common panel properties (distance, angles)
-    # INPUTS
-    #   Xj    : X(:,[1,2]) = panel endpoint coordinates
-    #   xi    : control point coordinates (2x1)
-    #   vdir  : direction of dot product, or None
-    #   onmid : true means xi is on the panel midpoint
-    # OUTPUTS
-    #   t, n   : panel-aligned tangent and normal vectors
-    #   x, z   : control point coords in panel-aligned coord system
-    #   d      : panel length
-    #   r1, r2 : distances from panel left/right edges to control point
-    #   theta1, theta2 : left/right angles
- 
-    # panel coordinates
-    xj1, zj1 = Xj[0,0], Xj[1,0]
-    xj2, zj2 = Xj[0,1], Xj[1,1]
-
-    # panel-aligned tangent and normal vectors
-    t = np.array([xj2-xj1, zj2-zj1])
-    d = norm2(t)
-    if d < 1e-15:
-        # Zero-length panel fallback
-        t = np.array([1.0, 0.0])
-        n = np.array([0.0, 1.0])
-        r1 = norm2(np.array([xi[0]-xj1, xi[1]-zj1]))
-        r2 = r1
-        theta1 = np.arctan2(xi[1]-zj1, xi[0]-xj1)
-        theta2 = theta1
-        x, z = xi[0]-xj1, xi[1]-zj1
-        return t, n, x, z, d, r1, r2, theta1, theta2
-        
-    t /= d
-    n = np.array([-t[1], t[0]])
-
-    # control point relative to (xj1,zj1)
-    xz = np.array([(xi[0]-xj1), (xi[1]-zj1)])
-    x = np.dot(xz,t)  # in panel-aligned coord system
-    z = np.dot(xz,n)  # in panel-aligned coord system
-
-    # distances and angles
-    d = dist(xj2-xj1, zj2-zj1)   # panel length
-    r1 = dist(x, z)              # left edge to control point
-    r2 = dist(x-d, z)            # right edge to control point
-    theta1 = atan2(z,x)          # left angle
-    theta2 = atan2(z,x-d)        # right angle
-
-    return t, n, x, z, d, r1, r2, theta1, theta2
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_linvortex_velocity(Xj, xi, onmid):
-    # calculates the velocity coefficients for a linear vortex panel
-    # INPUTS
-    #   Xj    : X(:,[1,2]) = panel endpoint coordinates
-    #   xi    : control point coordinates (2x1)
-    #   onmid : true means xi is on the panel midpoint
-    # OUTPUTS
-    #   a,b   : velocity influence coefficients of the panel
-    # DETAILS
-    #   The velocity due to the panel is then a*g1 + b*g2
-    #   where g1 and g2 are the vortex strengths at the panel endpoints
-    #   a,b are 2x1 vectors with velocity components
-    
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return np.zeros(2), np.zeros(2)
-
-    # velocity in panel-aligned coord system
-    if (onmid):
-        ug1, ug2 = 1/2 - 1/4,  1/4
-        wg1, wg2 = -1/(2*np.pi),  1/(2*np.pi)
-    else:
-        ep = 1e-9
-        logr1, theta1, theta2 = (0, np.pi, np.pi) if (r1 < ep) else (np.log(r1), theta1, theta2)
-        logr2, theta1, theta2 = (0,     0,     0) if (r2 < ep) else (np.log(r2), theta1, theta2)
-        
-        temp1 = (theta2-theta1)/(2*np.pi)
-        temp2 = (2*z*(logr1-logr2) - 2*x*(theta2-theta1))/(4*np.pi*d)
-        ug1 =  temp1 + temp2
-        ug2 =        - temp2
-        temp1 = (logr2-logr1)/(2*np.pi)
-        temp2 = (x*(logr1-logr2) - d + z*(theta2-theta1))/(2*np.pi*d)
-        wg1 =  temp1 + temp2
-        wg2 =        - temp2
-
-    # velocity influence in original coord system
-    a = np.array([ug1*t[0]+wg1*n[0], ug1*t[1]+wg1*n[1]]); # point 1
-    b = np.array([ug2*t[0]+wg2*n[0], ug2*t[1]+wg2*n[1]]); # point 2
-
-    return a, b
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_linvortex_stream(Xj, xi):
-    # calculates the streamfunction coefficients for a linear vortex panel
-    # INPUTS
-    #   Xj  : X(:,[1,2]) = panel endpoint coordinates
-    #   xi  : control point coordinates (2x1)
-    # OUTPUTS
-    #   a,b : streamfunction influence coefficients
-    # DETAILS
-    #   The streamfunction due to the panel is then a*g1 + b*g2
-    #   where g1 and g2 are the vortex strengths at the panel endpoints
-
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return 0.0, 0.0
-
-    # check for r1, r2 zero
-    ep = 1e-9
-    logr1 = 0. if (r1 < ep) else np.log(r1)
-    logr2 = 0. if (r2 < ep) else np.log(r2)
-  
-    # streamfunction components
-    P1 = (0.5/np.pi)*(z*(theta2-theta1) - d + x*logr1 - (x-d)*logr2);
-    P2 = x*P1 + (0.5/np.pi)*(0.5*r2**2*logr2 - 0.5*r1**2*logr1 - r2**2/4 + r1**2/4);
-  
-    # influence coefficients
-    a = P1-P2/d;
-    b =    P2/d;
-  
-    return a, b
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_constsource_velocity(Xj, xi):
-    # calculates the velocity coefficient for a constant source panel
-    # INPUTS
-    #   Xj    : X(:,[1,2]) = panel endpoint coordinates
-    #   xi    : control point coordinates (2x1)
-    # OUTPUTS
-    #   a     : velocity influence coefficient of the panel
-    # DETAILS
-    #   The velocity due to the panel is then a*s
-    #   where s is the panel source strength
-    #   a is a 2x1 vector with velocity components
-
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return np.zeros(2)
-  
-    ep = 1e-9
-    logr1, theta1, theta2 = (0, np.pi, np.pi) if (r1 < ep) else (np.log(r1), theta1, theta2)
-    logr2, theta1, theta2 = (0,     0,     0) if (r2 < ep) else (np.log(r2), theta1, theta2)
-
-    # velocity in panel-aligned coord system
-    u = (0.5/np.pi)*(logr1 - logr2)
-    w = (0.5/np.pi)*(theta2-theta1)
-  
-    # velocity in original coord system dotted with given vector
-    a = np.array([u*t[0]+w*n[0], u*t[1]+w*n[1]])
-
-    return a
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_constsource_stream(Xj, xi):
-    # calculates the streamfunction coefficient for a constant source panel
-    # INPUTS
-    #   Xj    : X(:,[1,2]) = panel endpoint coordinates
-    #   xi    : control point coordinates (2x1)
-    # OUTPUTS
-    #   a     : streamfunction influence coefficient of the panel
-    # DETAILS
-    #   The streamfunction due to the panel is then a*s
-    #   where s is the panel source strength
-  
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return 0.0
-    
-    # streamfunction
-    ep = 1e-9;
-    logr1, theta1, theta2 = (0, np.pi, np.pi) if (r1 < ep) else (np.log(r1), theta1, theta2)
-    logr2, theta1, theta2 = (0,     0,     0) if (r2 < ep) else (np.log(r2), theta1, theta2)
-
-    P = (x*(theta1-theta2) + d*theta2 + z*logr1 - z*logr2)/(2*np.pi)
-  
-    dP = d; # delta psi
-    P = (P - 0.25*dP) if ((theta1+theta2) > np.pi) else (P + 0.75*dP)
-
-    # influence coefficient
-    a = P
-  
-    return a
-
-
-#-------------------------------------------------------------------------------
-
-@njit(cache=True, fastmath=True, parallel=True)
-def build_Cgam_bulk(foil_x, wake_x, foil_gam, N, Nw, wake_t):
-    Cgam = np.zeros((Nw, N))
-    for i in prange(Nw):
-        for j in range(N):
-            # inviscid_velocity for single panel j to point i
-            # This is complex because inviscid_velocity processes all panels.
-            pass
-    return Cgam
-
-@njit(cache=True, fastmath=True, parallel=True)
-def build_B_bulk(foil_x, wake_x, N, Nw):
-    B = np.zeros((N+1, N+Nw-2))
-    for i in prange(N):
-        xi = foil_x[:,i]
-        for j in range(N-1):
-            Xj = np.empty((2,2))
-            Xj[0,0] = foil_x[0,j]; Xj[1,0] = foil_x[1,j]
-            Xj[0,1] = foil_x[0,j+1]; Xj[1,1] = foil_x[1,j+1]
-            B[i,j] = panel_constsource_stream(Xj, xi)
-            
-        for j in range(Nw-1):
-            Xj_w = np.empty((2,2))
-            Xj_w[0,0] = wake_x[0,j]; Xj_w[1,0] = wake_x[1,j]
-            Xj_w[0,1] = wake_x[0,j+1]; Xj_w[1,1] = wake_x[1,j+1]
-            Xm_0 = 0.5*(Xj_w[0,0] + Xj_w[0,1])
-            Xm_1 = 0.5*(Xj_w[1,0] + Xj_w[1,1])
-            
-            Xj_3 = np.empty((2,3))
-            Xj_3[0,0] = Xj_w[0,0]; Xj_3[0,1] = Xm_0; Xj_3[0,2] = Xj_w[0,1]
-            Xj_3[1,0] = Xj_w[1,0]; Xj_3[1,1] = Xm_1; Xj_3[1,2] = Xj_w[1,1]
-            
-            if j == Nw-2:
-                Xj_3[0,2] = 2*Xj_3[0,2] - Xj_3[0,1]
-                Xj_3[1,2] = 2*Xj_3[1,2] - Xj_3[1,1]
-                
-            Xl = np.empty((2,2))
-            Xl[0,0] = Xj_3[0,0]; Xl[1,0] = Xj_3[1,0]
-            Xl[0,1] = Xj_3[0,1]; Xl[1,1] = Xj_3[1,1]
-            a1, b1 = panel_linsource_stream(Xl, xi)
-            
-            if j > 0:
-                B[i,N-1+j] += 0.5*a1 + b1
-                B[i,N-1+j-1] += 0.5*a1
-            else:
-                B[i,N-1+j] += b1
-                
-            Xr = np.empty((2,2))
-            Xr[0,0] = Xj_3[0,1]; Xr[1,0] = Xj_3[1,1]
-            Xr[0,1] = Xj_3[0,2]; Xr[1,1] = Xj_3[1,2]
-            a2, b2 = panel_linsource_stream(Xr, xi)
-            
-            B[i, N-1+j] += a2 + 0.5*b2
-            if j < Nw-2:
-                B[i, N-1+j+1] += 0.5*b2
-            else:
-                B[i, N-1+j] += 0.5*b2
-    return B
-@njit(cache=True, fastmath=True, parallel=True)
-def build_Csig_bulk(foil_x, wake_x, wake_t, N, Nw):
-    Csig = np.zeros((Nw, N+Nw-2))
-    for i in prange(Nw):
-        xi = wake_x[:,i]
-        ti = wake_t[:,i]
-        
-        # airfoil constant sources
-        jstart = 1 if i == 0 else 0
-        jend = N - 1 - (1 if i == 0 else 0)
-        for j in range(jstart, jend):
-            Xj = np.empty((2,2))
-            Xj[0,0] = foil_x[0,j]; Xj[1,0] = foil_x[1,j]
-            Xj[0,1] = foil_x[0,j+1]; Xj[1,1] = foil_x[1,j+1]
-            v = panel_constsource_velocity(Xj, xi)
-            Csig[i,j] = v[0]*ti[0] + v[1]*ti[1]
-            
-        # wake sources
-        for j in range(Nw):
-            I1 = max(j-1, 0)
-            I2 = j
-            I3 = min(j+1, Nw-1)
-            
-            Xj_low = np.empty((2,2))
-            Xj_low[0,0] = 0.5*(wake_x[0,I1] + wake_x[0,I2]); Xj_low[1,0] = 0.5*(wake_x[1,I1] + wake_x[1,I2])
-            Xj_low[0,1] = wake_x[0,I2]; Xj_low[1,1] = wake_x[1,I2]
-            
-            Xj_high = np.empty((2,2))
-            Xj_high[0,0] = wake_x[0,I2]; Xj_high[1,0] = wake_x[1,I2]
-            Xj_high[0,1] = 0.5*(wake_x[0,I2] + wake_x[0,I3]); Xj_high[1,1] = 0.5*(wake_x[1,I2] + wake_x[1,I3])
-            
-            if j == Nw-1:
-                Xj_high[0,1] = 2*Xj_high[0,0] - Xj_low[0,0]
-                Xj_high[1,1] = 2*Xj_high[1,0] - Xj_low[1,0]
-                
-            d1 = np.sqrt((Xj_low[0,1]-Xj_low[0,0])**2 + (Xj_low[1,1]-Xj_low[1,0])**2)
-            d2 = np.sqrt((Xj_high[0,1]-Xj_high[0,0])**2 + (Xj_high[1,1]-Xj_high[1,0])**2)
-            
-            if i == j:
-                if j == 0:
-                    dl = np.sqrt((foil_x[0,1]-foil_x[0,0])**2 + (foil_x[1,1]-foil_x[1,0])**2)
-                    du = np.sqrt((foil_x[0,N-1]-foil_x[0,N-2])**2 + (foil_x[1,N-1]-foil_x[1,N-2])**2)
-                    Csig[i, 0] += (0.5/np.pi)*(np.log(dl/d2) + 1)
-                    Csig[i, N-2] += (0.5/np.pi)*(np.log(du/d2) + 1)
-                    Csig[i, N-1] += -0.5/np.pi
-                elif j == Nw-1:
-                    pass # j==Nw-1 handled via j-1
-                else:
-                    aa = (0.25/np.pi)*np.log(d1/d2)
-                    Csig[i, N-1+j-1] += aa + 0.5/np.pi
-                    Csig[i, N-1+j] += aa - 0.5/np.pi
-            else:
-                if j == 0:
-                    a_v, b_v = panel_linsource_velocity(Xj_high, xi)
-                    a = a_v[0]*ti[0] + a_v[1]*ti[1]
-                    b = b_v[0]*ti[0] + b_v[1]*ti[1]
-                    Csig[i,N-1] += b
-                    Csig[i,0] += a
-                    Csig[i,N-2] += a
-                elif j == Nw-1:
-                    X_ghost = np.empty((2,2))
-                    X_ghost[0,0] = Xj_low[0,0]; X_ghost[1,0] = Xj_low[1,0]
-                    X_ghost[0,1] = Xj_high[0,1]; X_ghost[1,1] = Xj_high[1,1]
-                    v_g = panel_constsource_velocity(X_ghost, xi)
-                    a = v_g[0]*ti[0] + v_g[1]*ti[1]
-                    Csig[i, N+Nw-3] += a
-                else:
-                    a1_v, b1_v = panel_linsource_velocity(Xj_low, xi)
-                    a2_v, b2_v = panel_linsource_velocity(Xj_high, xi)
-                    a1 = a1_v[0]*ti[0] + a1_v[1]*ti[1]; b1 = b1_v[0]*ti[0] + b1_v[1]*ti[1]
-                    a2 = a2_v[0]*ti[0] + a2_v[1]*ti[1]; b2 = b2_v[0]*ti[0] + b2_v[1]*ti[1]
-                    Csig[i, N-1+j-1] += a1 + 0.5*b1
-                    Csig[i, N-1+j]   += 0.5*a2 + b2
-    return Csig
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_linsource_velocity(Xj, xi):
-    # calculates the velocity coefficients for a linear source panel
-    # INPUTS
-    #   Xj    : X(:,[1,2]) = panel endpoint coordinates
-    #   xi    : control point coordinates (2x1)
-    # OUTPUTS
-    #   a,b   : velocity influence coefficients of the panel
-    # DETAILS
-    #   The velocity due to the panel is then a*s1 + b*s2
-    #   where s1 and s2 are the source strengths at the panel endpoints
-    #   a,b are 2x1 vectors with velocity components
-
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return np.zeros(2), np.zeros(2)
-
-    # velocity in panel-aligned coord system
-    ep = 1e-9
-    logr1, theta1, theta2 = (0, np.pi, np.pi) if (r1 < ep) else (np.log(r1), theta1, theta2)
-    logr2, theta1, theta2 = (0,     0,     0) if (r2 < ep) else (np.log(r2), theta1, theta2)
-    
-    temp1 = (logr1-logr2)/(2*np.pi)
-    temp2 = (x*(logr1-logr2) - d + z*(theta2-theta1))/(2*np.pi*d)
-    ug1 =  temp1 - temp2
-    ug2 =          temp2
-    temp1 = (theta2-theta1)/(2*np.pi)
-    temp2 = (-z*(logr1-logr2) + x*(theta2-theta1))/(2*np.pi*d)
-    wg1 =  temp1 - temp2
-    wg2 =          temp2
-  
-    # velocity influence in original coord system
-    a = np.array([ug1*t[0]+wg1*n[0], ug1*t[1]+wg1*n[1]]) # point 1
-    b = np.array([ug2*t[0]+wg2*n[0], ug2*t[1]+wg2*n[1]]) # point 2
-  
-    return a, b
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def panel_linsource_stream(Xj, xi):
-    # calculates the streamfunction coefficients for a linear source panel
-    # INPUTS
-    #   Xj  : X(:,[1,2]) = panel endpoint coordinates
-    #   xi  : control point coordinates (2x1)
-    # OUTPUTS
-    #   a,b : streamfunction influence coefficients
-    # DETAILS
-    #   The streamfunction due to the panel is then a*s1 + b*s2
-    #   where s1 and s2 are the source strengths at the panel endpoints
-
-    # panel info
-    t, n, x, z, d, r1, r2, theta1, theta2 = panel_info(Xj, xi)
-    
-    if d < 1e-15:
-        return 0.0, 0.0
-
-    # make branch cut at theta = 0
-    if (theta1<0): theta1 = theta1 + 2*np.pi
-    if (theta2<0): theta2 = theta2 + 2*np.pi
-    
-    # check for r1, r2 zero
-    ep = 1e-9;
-    logr1, theta1, theta2 = (0, np.pi, np.pi) if (r1 < ep) else (np.log(r1), theta1, theta2)
-    logr2, theta1, theta2 = (0,     0,     0) if (r2 < ep) else (np.log(r2), theta1, theta2)
-    
-    # streamfunction components
-    P1 = (0.5/np.pi)*(x*(theta1-theta2) + theta2*d + z*logr1 - z*logr2)
-    P2 = x*P1 + (0.5/np.pi)*(0.5*r2**2*theta2 - 0.5*r1**2*theta1 - 0.5*z*d)
-  
-    # influence coefficients
-    a = P1-P2/d;
-    b =    P2/d;
-  
-    return a, b
-
-
-
-# ============ GEOMETRY ==============
 
 #-------------------------------------------------------------------------------
 def mgeom_flap(M, xzhinge, eta):
@@ -1493,6 +2541,28 @@ def space_geom(dx0, L, Np):
   
 
 #-------------------------------------------------------------------------------
+def open_base(X):
+    # removes points that lie on a blunt trailing-edge base
+    # INPUT/OUTPUT
+    #   X : coordinates from the lower to the upper trailing edge, 2 x npoint
+    # DETAILS
+    #   Coordinate files of blunt (e.g. wind-turbine) airfoils often close the contour with
+    #   points on the base.  The solver models the base with a trailing-edge panel, so the
+    #   contour must start and end at the corners.
+
+    c = max(X[0,:]) - min(X[0,:]); xte = max(X[0,:])
+    def corner(Y):
+        k = 0
+        while k < Y.shape[1]//4 and Y[0,k] > xte-0.02*c:
+            dx, dz = abs(Y[:,k+1]-Y[:,k])
+            if dz <= 2.*dx: break   # no longer on the base
+            k += 1
+        return k
+    i, j = corner(X), corner(X[:,::-1])
+    Y = X[:,i:X.shape[1]-j]
+    return Y if (i or j) and np.hypot(*(Y[:,-1]-Y[:,0])) > 1e-3*c else X
+
+#-------------------------------------------------------------------------------
 def set_coords(M, X):
     # sets geometry from coordinate matrix
     # INPUTS
@@ -1513,7 +2583,8 @@ def set_coords(M, X):
     A = 0.;
     for i in range(X.shape[1]-1): A += (X[0,i+1]-X[0,i])*(X[1,i+1]+X[1,i])
     if (A<0): X = np.fliplr(X)
-  
+    X = open_base(np.array(X, dtype=float))
+
     # store points in M
     M.geom.npoint = X.shape[1]
     M.geom.xpoint = X;
@@ -1598,26 +2669,21 @@ def spline_curvature(Xin, N, Ufac, TEfac, stgt):
     xyfine = splineval(PP, s)
     PPfine = spline2d(xyfine)
   
-    if (stgt == None):
+    if (stgt is None):
         s = PPfine['X'].x
         sk = np.zeros(nfine)
         xq, wq = quadseg()
-        for i in range(nfine-1):
-            ds = s[i+1]-s[i]
-            st = xq*ds
-            px = PPfine['X'].c[:,i]
-            xss = 6.0*px[0]*st + 2.0*px[1]
-            py = PPfine['Y'].c[:,i]
-            yss = 6.0*py[0]*st + 2.0*py[1]
-            skint = 0.01*Ufac+0.5*np.dot(wq, np.sqrt(xss*xss + yss*yss))*ds
-      
-            # force TE resolution
-            xx = (0.5*(xyfine[0,i]+xyfine[0,i+1])-xmin)/(xmax-xmin) # close to 1 means at TE
-            skint = skint + TEfac*0.5*np.exp(-100*(1.0-xx))
+        ds = np.diff(s)
+        st = xq[:,None]*ds
+        px, py = PPfine['X'].c, PPfine['Y'].c
+        xss = 6.0*px[0]*st + 2.0*px[1]
+        yss = 6.0*py[0]*st + 2.0*py[1]
+        skint = 0.01*Ufac + 0.5*(wq @ np.sqrt(xss*xss + yss*yss))*ds
+        # force TE resolution
+        xx = (0.5*(xyfine[0,:-1]+xyfine[0,1:])-xmin)/(xmax-xmin) # close to 1 means at TE
+        skint = skint + TEfac*0.5*np.exp(-100*(1.0-xx))
+        sk[1:] = np.cumsum(skint)
 
-            # increment sk
-            sk[i+1] = sk[i] + skint
-    
         # offset by fraction of average to avoid problems with zero curvature
         sk = sk + 2.0*sum(sk)/nfine
     
@@ -1641,31 +2707,23 @@ def spline2d(X):
     # OUTPUT
     #   PP : two-dimensional spline structure 
   
-    N = X.shape[1]; S, Snew = np.zeros(N), np.zeros(N)
+    N = X.shape[1]; S = np.zeros(N)
 
-    # estimate the arclength and spline x, y separately
-    for i in range(1,N): S[i] = S[i-1] + norm2(X[:,i]-X[:,i-1])
-    PPX = CubicSpline(S,X[0,:])
-    PPY = CubicSpline(S,X[1,:])
+    # estimate the arclength and spline x, y
+    S[1:] = np.cumsum(np.hypot(np.diff(X[0,:]), np.diff(X[1,:])))
+    PPX, PPY = CubicSpline(S,X[0,:]), CubicSpline(S,X[1,:])
   
     # re-integrate to true arclength via several passes
     xq, wq = quadseg()
     for ipass in range(10):
-        serr = 0
-        Snew[0] = S[0]
-        for i in range(N-1):
-            ds = S[i+1]-S[i]
-            st = xq*ds
-            px = PPX.c[:,i]
-            xs = 3.0*px[0]*st*st + 2.0*px[1]*st + px[2]
-            py = PPY.c[:,i]
-            ys = 3.0*py[0]*st*st + 2.0*py[1]*st + py[2]
-            sint = np.dot(wq, np.sqrt(xs*xs + ys*ys))*ds
-            serr = max(serr, abs(sint-ds))
-            Snew[i+1] = Snew[i] + sint
-        S[:] = Snew
-        PPX = CubicSpline(S,X[0,:])
-        PPY = CubicSpline(S,X[1,:])
+        ds = np.diff(S); st = xq[:,None]*ds
+        px, py = PPX.c, PPY.c
+        xs = 3.0*px[0]*st*st + 2.0*px[1]*st + px[2]
+        ys = 3.0*py[0]*st*st + 2.0*py[1]*st + py[2]
+        sint = (wq @ np.sqrt(xs*xs + ys*ys))*ds
+        S[1:] = np.cumsum(sint)
+        PPX, PPY = CubicSpline(S,X[0,:]), CubicSpline(S,X[1,:])
+        if max(abs(sint-ds)) < 1e-13*S[-1]: break
 
     return {'X':PPX, 'Y':PPY}
   
@@ -1716,89 +2774,6 @@ def quadseg():
 # ============ VISCOUS FUNCTIONS ==============
 
 #-------------------------------------------------------------------------------
-def calc_ue_m(M):
-    # calculates sensitivity matrix of ue w.r.t. transpiration BC mass sources
-    # INPUT
-    #   M : nfoil class with wake already built
-    # OUTPUT
-    #   M.vsol.sigma_m : d(source)/d(mass) matrix, for computing source strengths
-    #   M.vsol.ue_m    : d(ue)/d(mass) matrix, for computing tangential velocity
-    # DETAILS
-    #   "mass" flow refers to area flow (we exclude density)
-    #   sigma_m and ue_m return values at each node (airfoil and wake)
-    #   airfoil panel sources are constant strength
-    #   wake panel sources are two-piece linear
-  
-    assert len(M.isol.gam) > 0, 'No inviscid solution'
-    N, Nw = M.foil.N, M.wake.N  # number of points on the airfoil/wake
-    assert Nw>0, 'No wake'
-  
-    # Cgam = d(wake uei)/d(gamma)   [Nw x N]   (not sparse)
-    Cgam = build_Cgam_bulk(M.foil.x, M.wake.x, M.isol.gam, M.foil.N, M.wake.N, M.wake.t)
-  
-    # B = d(airfoil surf streamfunction)/d(source)  [(N+1) x (N+Nw-2)]  (not sparse)
-    B = build_B_bulk(M.foil.x, M.wake.x, N, Nw)
-
-    # Bp = - inv(AIC) * B   [N x (N+Nw-2)]  (not sparse)
-    # Note, Bp is d(airfoil gamma)/d(source)
-    Bp = -np.linalg.solve(M.isol.AIC, B)  # this has N+1 rows, but the last one is zero
-    Bp = Bp[:-1,:]  # trim the last row
-
-    # Csig = d(wake uei)/d(source) [Nw x (N+Nw-2)]  (not sparse)
-    Csig = build_Csig_bulk(M.foil.x, M.wake.x, M.wake.t, N, Nw)
-  
-    # compute ue_sigma = d(unsigned ue)/d(source) [(N+Nw) x (N+Nw-2)] (not sparse)
-    # Df = +/- Bp = d(foil uei)/d(source)  [N x (N+Nw-2)]  (not sparse)
-    # Dw = (Cgam*Bp + Csig) = d(wake uei)/d(source)  [Nw x (N+Nw-2)]  (not sparse)
-    Dw = np.dot(Cgam,Bp) + Csig
-    Dw[0,:] = Bp[-1,:]  # ensure first wake point has same ue as TE
-    M.vsol.ue_sigma = np.vstack((Bp, Dw))  # store combined matrix
-  
-    # build ue_m from ue_sigma, using sgnue
-    rebuild_ue_m(M)
-
-#-------------------------------------------------------------------------------
-def rebuild_ue_m(M):
-    # rebuilds ue_m matrix after stagnation panel change (new sgnue)
-    # INPUT
-    #   M : nfoil class with calc_ue_m already called once
-    # OUTPUT
-    #   M.vsol.sigma_m : d(source)/d(mass) matrix, for computing source strengths
-    #   M.vsol.ue_m    : d(ue)/d(mass) matrix, for computing tangential velocity
-    # DETAILS
-    #   "mass" flow refers to area flow (we exclude density)
-    #   sigma_m and ue_m return values at each node (airfoil and wake)
-    #   airfoil panel sources are constant strength
-    #   wake panel sources are two-piece linear
-
-    assert len(M.vsol.ue_sigma) > 0, 'Need ue_sigma to build ue_m'
-  
-    # Dp = d(source)/d(mass)  [(N+Nw-2) x (N+Nw)]  (sparse)
-    N, Nw = M.foil.N, M.wake.N  # number of points on the airfoil/wake
-    if (type(M.vsol.sigma_m) == list) or not (M.vsol.sigma_m.shape == (N+Nw-2, N+Nw)):
-        alloc_Dp = True
-        M.vsol.sigma_m = sparse.lil_matrix((N+Nw-2,N+Nw))  # empty matrix
-    else:
-        alloc_Dp = False
-        M.vsol.sigma_m *= 0.
-    for i in range(N-1):
-        ds = M.foil.s[i+1]-M.foil.s[i]
-        # Note, at stagnation: ue = K*s, dstar = const, m = K*s*dstar
-        # sigma = dm/ds = K*dstar = m/s (separate for each side, +/-)
-        M.vsol.sigma_m[i,[i,i+1]] = M.isol.sgnue[[i,i+1]]*np.array([-1.,1.])/ds
-    for i in range(Nw-1):
-        ds = M.wake.s[i+1]-M.wake.s[i]
-        M.vsol.sigma_m[N-1+i,[N+i,N+i+1]] = np.array([-1.,1.])/ds
-    if (alloc_Dp):
-        M.vsol.sigma_m = M.vsol.sigma_m.tocsr()
-  
-    # sign of ue at all points (wake too)
-    sgue = np.concatenate((M.isol.sgnue, np.ones(Nw)))
-  
-    # ue_m = ue_sigma * sigma_m [(N+Nw) x (N+Nw)] (not sparse)
-    M.vsol.ue_m = sparse.spdiags(sgue,0,N+Nw,N+Nw,'csr') @ M.vsol.ue_sigma @ M.vsol.sigma_m
-  
-#-------------------------------------------------------------------------------
 def init_thermo(M):
     # initializes thermodynamics variables in param structure
     # INPUT
@@ -1826,19 +2801,6 @@ def init_thermo(M):
     M.param.rho0 = rhoinf*(1+0.5*gmi*Minf**2)**(1/gmi)  # stag density
 
 #-------------------------------------------------------------------------------
-def identify_surfaces(M):
-    # identifies lower/upper/wake surfaces
-    # INPUT
-    #   M  : nfoil class with stagnation point found
-    # OUTPUT
-    #   M.vsol.Is : list of of node indices for lower(1), upper(2), wake(3)
-    
-    M.vsol.Is = [range(M.isol.Istag[0],-1,-1), 
-                 range(M.isol.Istag[1],M.foil.N),
-                 range(M.foil.N, M.foil.N+M.wake.N)]
-
-
-#-------------------------------------------------------------------------------
 def set_wake_gap(M):
     # sets height (delta*) of dead air in wake
     # INPUT
@@ -1850,82 +2812,142 @@ def set_wake_gap(M):
     #   See Drela, IBL for Blunt Trailing Edges, 1989, 89-2166-CP
   
     t,hTE,dtdx,tcp,tdp = TE_info(M.foil.x) # trailing-edge info
-    flen = 2.5 # length-scale factor
+    flen = M.param.lwgap # length-scale factor
+    if M.param.blmodel == 'xfoil': dtdx = dtdx/sqrt(max(1.-dtdx**2, 1e-12)) # tangent, not sine
     dtdx = min(max(dtdx,-3./flen), 3./flen)  # clip TE thickness slope
     Lw = flen*hTE
     wgap = np.zeros(M.wake.N)
-    for i in range(M.wake.N):
-        xib = (M.isol.xi[M.foil.N+i] - M.isol.xi[M.foil.N])/Lw
+    if Lw > 0.:
+      for i in range(M.wake.N):
+        xib = (M.wake.s[i] - M.wake.s[0])/Lw
         if (xib <= 1): wgap[i] = hTE*(1+(2+flen*dtdx)*xib)*(1-xib)**2
     M.vsol.wgap = wgap
 
 
 #-------------------------------------------------------------------------------
-def stagpoint_move(M):
-    # moves the LE stagnation point on the airfoil using the global solution ue
-    # INPUT
-    #   M  : nfoil class with a valid solution in M.glob.U
-    # OUTPUT
-    #   New sstag, sstag_ue, xi in M.isol
-    #   Possibly new stagnation panel, Istag, and hence new surfaces and matrices
-  
-    N = M.foil.N   # number of points on the airfoil
-    I = M.isol.Istag  # current adjacent node indices
-    ue = M.glob.U[3,:]  # edge velocity
-    sstag0 = M.isol.sstag  # original stag point location
-  
-    newpanel = True;  # are we moving to a new panel?
-    if (ue[I[1]] < 0):
-        # move stagnation point up (larger s, new panel)
-        vprint(M.param,2, '  Moving stagnation point up')
-        for j in range(I[1], N):
-            if (ue[j] > 0): break
-        if j >= N-1 and ue[j] <= 0:
-            vprint(M.param, 1, '** stagpoint_move: no stagnation point found (up) **')
-            return False
-        I1 = j
-        for j in range(I[1], I1): ue[j] *= -1.
-        I[0], I[1] = I1-1, I1  # new panel
-    elif (ue[I[0]] < 0):
-        # move stagnation point down (smaller s, new panel)
-        vprint(M.param,2, '  Moving stagnation point down')
-        for j in range(I[0], -1, -1):
-            if (ue[j] > 0): break
-        if j <= 0 and ue[j] <= 0:
-            vprint(M.param, 1, '** stagpoint_move: no stagnation point found (down) **')
-            return False
-        I0 = j
-        for j in range(I0+1,I[0]+1): ue[j] *= -1.
-        I[0], I[1] = I0, I0+1  # new panel
-    else: newpanel = False; # staying on the current panel
+KLAG = {'const':0, 'rfoil':1, 'rfoil2025':2, 'qfoil':3}
 
-    # move point along panel
-    ues, S = ue[I], M.foil.s[I]
-    if (ues[0] <= 0) or (ues[1] <= 0):
-        vprint(M.param, 1, '** stagpoint_move: velocity error (ues=[%.4e, %.4e]) **'%(ues[0], ues[1]))
-        return False
-    den = ues[0] + ues[1]; w1 = ues[1]/den; w2 = ues[0]/den
-    M.isol.sstag = w1*S[0] + w2*S[1]  # s location
-    M.isol.xstag = np.dot(M.foil.x[:,I], np.r_[w1,w2]) # x location
-    M.isol.sstag_ue = np.r_[ues[1], -ues[0]]*(S[1]-S[0])/(den*den)
-    vprint(M.param,2, '  Moving stagnation point: s=%.15e -> s=%.15e'%(sstag0, M.isol.sstag))
-  
-    # set new xi coordinates for every point
-    M.isol.xi = np.concatenate((abs(M.foil.s-M.isol.sstag), M.wake.s-M.isol.sstag))
-  
-    # matrices need to be recalculated if on a new panel
-    if (newpanel):
-        vprint(M.param,2, '  New stagnation panel = %d %d'%(I[0], I[1]))
-        M.isol.Istag = I  # new panel indices
-        for i in range(I[0]+1): M.isol.sgnue[i] = -1
-        for i in range(I[0]+1,N): M.isol.sgnue[i] = 1
-        identify_surfaces(M)  # re-identify surfaces
-        M.glob.U[3,:] = ue  # sign of ue changed on some points near stag
-        M.glob.realloc = True
-        rebuild_ue_m(M)
+def drag_factor(M):
+    # factor g of the drag correction.  'auto' scales the value fitted for XFOIL, 0.4, with the
+    # equilibrium shear stress: J. Aircraft 53(6), 2016, eq. 25
+    p = M.param
+    return p.GA**2*p.GB/(42.0841*(1+p.xctwake)) if p.dragcorr == 'auto' else float(p.dragcorr)
 
-    return True
+def param_vector(M):
+    # packs the parameters used by the compiled kernels
+    p = M.param
+    assert p.blmodel in ('nfoil', 'xfoil'), "param.blmodel must be 'nfoil' or 'xfoil'"
+    assert p.klag in KLAG, 'param.klag must be one of %s'%(list(KLAG))
+    return np.array([p.Vinf, p.mu0, p.rho0, p.H0, p.Tsrat, p.gam, p.KTl, p.Minf, p.SlagK, p.Dlr,
+                     p.Cuq, p.ncrit, p.CtauC, p.CtauE, p.GA, p.GB, p.GC, p.blmodel == 'xfoil', KLAG[p.klag], p.xctwake], float)
 
+#-------------------------------------------------------------------------------
+def trip_locations(M):
+    # arclength s of the forced transition points on the lower/upper surface (nan if none)
+    X, S = M.foil.x, M.foil.s
+    ile = np.argmin(X[0,:]); xc = (X[0,:]-X[0,ile])/M.geom.chord
+    st = np.full(2, np.nan)
+    if M.param.xftl < 1.: st[0] = np.interp(M.param.xftl, xc[ile::-1], S[ile::-1])
+    if M.param.xftu < 1.: st[1] = np.interp(M.param.xftu, xc[ile:], S[ile:])
+    # 0: fully turbulent, wherever the stagnation point is
+    if M.param.xftl <= 0.: st[0] = np.inf
+    if M.param.xftu <= 0.: st[1] = -np.inf
+    return st
+
+def effective_trip(M, strip):
+    # A trip cannot make the boundary layer turbulent where it is too thin, close to the stagnation
+    # point: there the turbulent equations have no solution.  It is moved downstream to where the
+    # laminar momentum thickness (Thwaites, inviscid flow) reaches Re_theta = M.param.Retrip
+    Rmin = M.glob.retrip if M.glob.retrip > 0 else M.param.Retrip
+    a = M.oper.alpha; q = M.isol.gamref[:M.foil.N] @ np.array([cosd(a), sind(a)]); s = M.foil.s
+    i = int(np.argmax((q[:-1] < 0) & (q[1:] >= 0)))       # q changes sign at stagnation
+    s0 = s[i] - q[i]*(s[i+1]-s[i])/(q[i+1]-q[i]); nu = M.param.mu0/M.param.rho0
+    st = np.array(strip, float)
+    for k in range(2):
+        if np.isnan(st[k]): continue
+        if k == 0: x, u = s0-s[i::-1], -q[i::-1]
+        else: x, u = s[i+1:]-s0, q[i+1:]
+        x, u = np.r_[0., x], np.r_[0., np.maximum(u, 1e-9)]
+        if np.isfinite(st[k]) and (s0-st[k] if k == 0 else st[k]-s0) <= 0.:
+            st[k] = np.nan; continue                      # behind the stagnation point
+        I = np.cumsum(np.r_[0., 0.5*(u[1:]**5+u[:-1]**5)*np.diff(x)])
+        I[1:] += u[1]**5*x[1]*(1/6-1/2)                   # exact in the first interval, u ~ x
+        Rt = np.r_[0., np.sqrt(0.45*I[1:]/(nu*u[1:]**4))]
+        Rk = max(Rmin, 200.) if np.isinf(strip[k]) else Rmin
+        j = int(np.argmax(Rt >= Rk))
+        if j == 0: st[k] = np.nan; continue               # never reached
+        xm = x[j-1]+(Rk-Rt[j-1])/(Rt[j]-Rt[j-1])*(x[j]-x[j-1])
+        st[k] = min(st[k], s0-xm) if k == 0 else max(st[k], s0+xm)
+    return st
+
+#-------------------------------------------------------------------------------
+class NewtonState:
+    # working arrays of the coupled solver, with nodes in marching order
+    # (lower surface, upper surface, wake), refreshed when the stagnation point moves
+    def __init__(S, M):
+        S.M, S.P, S.strip = M, param_vector(M), trip_locations(M)
+        S.hTE = TE_info(M.foil.x)[1]
+        S.N, S.Nw = M.foil.N, M.wake.N
+        S.Istag = None
+        n = S.N + S.Nw
+        S.R, S.C = np.zeros((n,3)), np.zeros((n,3))
+        S.A, S.B = np.zeros((n,3,4)), np.zeros((n,3,4))
+        S.Jp, S.Bu, S.xt = np.zeros((2,6,8)), np.zeros((3,4)), np.zeros(2)
+        S.jt, S.Rt, S.At = np.zeros(2,int), np.zeros((2,4)), np.zeros((2,4,5))
+        S.Bt, S.Ct = np.zeros((2,4,4)), np.zeros((2,4))
+        S.lim = np.zeros(n, bool)
+        S.set_order()
+
+    def set_order(S):
+        M = S.M; I0 = M.isol.Istag[0]
+        if S.Istag != I0:
+            S.ord = np.concatenate([np.array(I) for I in M.vsol.Is])
+            S.nl, S.nu = I0+1, S.N-I0-1
+            S.Istag = I0
+            S.set_D()
+        S.xi = M.isol.xi[S.ord]
+        S.gap = np.concatenate((np.zeros(S.N), M.vsol.wgap))
+        if np.isnan(S.strip).all(): S.xf = np.full(2, 1e30); return
+        st = effective_trip(M, S.strip)
+        xf = np.array([M.isol.sstag-st[0], st[1]-M.isol.sstag])
+        S.xf = np.where(xf > 0, xf, 1e30)   # ignored if none, or behind the stagnation point
+
+    def set_D(S):
+        sg = S.M.vsol.sgn[S.ord]
+        S.D = sg[:,None]*S.M.vsol.ue_mu[np.ix_(S.ord, S.ord)]*sg
+
+    def load(S):
+        S.U = S.M.glob.U[:,S.ord].T.copy()
+        S.turb = S.M.vsol.turb[S.ord].astype(bool)
+        d = S.M.vsol.str - S.M.isol.sstag     # nan if there is no transition
+        S.xt = np.nan_to_num(np.array([-d[0], d[1]]), nan=-1.)
+
+    def store(S):
+        M = S.M
+        M.glob.U[:,S.ord] = S.U.T
+        M.vsol.turb[S.ord] = S.turb
+        xt = np.where(S.xt > 0, S.xt, np.nan)
+        M.vsol.str = M.isol.sstag + np.array([-xt[0], xt[1]])
+
+    def march(S, mixed):
+        return march(S.U, S.xi, S.gap, S.turb, S.nl, S.nu, S.Nw, S.hTE, S.xf, S.P, mixed, S.xt,
+                          S.lim)
+
+    def residual(S, uei, pinned=False):
+        assemble(S.U, S.xi, S.gap, S.turb, S.nl, S.nu, S.Nw, S.hTE, S.xf, S.P,
+                      S.R, S.A, S.B, S.C, S.Jp, S.Bu, S.xt,
+                      S.jt, S.Rt, S.At, S.Bt, S.Ct, S.lim)
+        S.Ru = S.U[:,3] - uei[S.ord] - S.D @ (S.U[:,1]*S.U[:,3])
+        if pinned: S.Ru[0] = 0.
+        # equations in the transition intervals, including n(xt) = ncrit
+        rt = sum(S.Rt[i,3]**2 for i in range(2) if S.jt[i] >= 0)
+        return sqrt(np.sum(S.R**2) + np.sum(S.Ru**2) + rt)
+
+    def solve(S, ua, pinned=False):
+        st = S.M.isol.sstag_ue; D, ua = S.D, ua[S.ord]
+        if pinned: D = D.copy(); D[0,:] = 0.; ua[0] = 0.
+        return eliminate(S.U, S.turb, S.xi, S.nl, S.nu, S.Nw, S.R, S.A, S.B, S.C, S.Jp, S.Bu,
+                              S.jt, S.Rt, S.At, S.Bt, S.Ct, D, S.Ru, st[0], st[1], ua)
 
 #-------------------------------------------------------------------------------
 def solve_viscous(M):
@@ -1935,2080 +2957,483 @@ def solve_viscous(M):
     # OUTPUT
     #   M.glob.U : global solution
     #   M.post   : post-processed quantities
+    # DETAILS
+    #   With M.oper.initbl = False, starts from the current solution if there is one.
+    #   If Newton fails, the point is approached from easier angles of attack
+    #   (unless M.param.autocont = False).
 
-    solve_inviscid(M)
-    M.oper.viscous = True
-    init_thermo(M)
-    build_wake(M)
-    stagpoint_find(M)  # from the inviscid solution
-    identify_surfaces(M)
-    set_wake_gap(M)  # blunt TE dead air extent in wake
-    calc_ue_m(M)
-    init_boundary_layer(M) # initialize boundary layer from ue
-    if not stagpoint_move(M):  # move stag point, using viscous solution
-        vprint(M.param, 1, '** stagpoint_move failed during init; treating as non-convergence **')
-        M.glob.conv = False
-        calc_force(M)
-        get_distributions(M)
-        return
-    solve_coupled(M) # solve coupled system
+    oper = M.oper
+    oper.viscous = True
+    warm = (not oper.initbl) and M.glob.conv and has_bl(M)
+    target, M.glob.niter = oper.alpha, 0
+    M.glob.retrip = M.param.Retrip
+    ok = solve_point(M, warm)
+    if not ok and warm:
+        oper.alpha = target
+        ok = solve_point(M, False)
+    trips = [x for x in (M.param.xftu, M.param.xftl) if x < 1.]
+    if not ok and M.param.autocont and trips:
+        # the turbulent layer started too close to the stagnation point: 320 is Preston's
+        # limit for a turbulent layer on a flat plate
+        for Rmin in (200., 320.):
+            if ok or Rmin <= max(M.param.Retrip, 200. if max(trips) <= 0. else 0.): continue
+            oper.alpha, M.glob.retrip = target, Rmin
+            ok = solve_point(M, False)
+    if not ok and M.param.autocont:
+        ok = continuation(M, target)
+    M.glob.conv = ok
+    if not ok: vprint(M.param, 1, '\n** Global Newton NOT CONVERGED **\n')
     calc_force(M)
     get_distributions(M)
 
+def has_bl(M):
+    return isinstance(M.glob.U, np.ndarray) and M.wake.N > 0 and \
+        M.glob.U.shape[1] == M.foil.N+M.wake.N
 
+#-------------------------------------------------------------------------------
+def solve_point(M, warm):
+    # one attempt at the current operating point; returns True if converged
+    init_thermo(M)
+    build_gamma(M, M.oper.alpha)
+    if not warm and M.oper.givencl: cltrim_inviscid(M)
+    if M.isol.alpha_wake is None or abs(M.isol.alpha_wake-M.oper.alpha) > 1e-9 \
+       or M.isol.wakelen != M.geom.wakelen:
+        build_wake(M)
+    set_wake_gap(M)
+    M.glob.conv = False
+    M.glob.Nsys = M.foil.N + M.wake.N
+    try:
+        if warm:
+            vprint(M.param,1, '\n <<< Starting with current boundary layer >>> \n')
+            predict(M)
+        else:
+            vprint(M.param,1, '\n <<< Initializing the boundary layer >>> \n')
+            init_boundary_layer(M)
+        return solve_coupled(M)
+    except (np.linalg.LinAlgError, ZeroDivisionError, AssertionError) as e:
+        vprint(M.param, 1, '** solver stopped: %s **'%(e))
+        return False
+
+#-------------------------------------------------------------------------------
+def continuation(M, target):
+    # approaches a difficult angle of attack through easier ones, with adaptive steps
+    if M.oper.givencl: return False
+    vprint(M.param, 1, '\n <<< Approaching the operating point by continuation >>> \n')
+    a = None
+    for f in (0.7, 0.4, 0.1, -0.2):     # find a starting point that converges
+        M.oper.alpha = f*target
+        if solve_point(M, False): a = M.oper.alpha; break
+    if a is None:
+        M.oper.alpha = target
+        return False
+    good = save_state(M)
+    da = target-a; h = np.sign(da)*min(abs(da), 1.)
+    for k in range(60):
+        M.oper.alpha = target if abs(target-a) <= abs(h) else a+h
+        if solve_point(M, True):
+            a = M.oper.alpha
+            if a == target: return True
+            good = save_state(M); h *= 1.5
+        else:
+            restore_state(M, good); h *= 0.35
+            if abs(h) < 0.02: break
+    M.oper.alpha = target   # report the last attempt at the target
+    solve_point(M, True)
+    return M.glob.conv
+
+def save_state(M):
+    return copy.deepcopy((M.isol.Istag, M.vsol.str, M.glob.dxda, M.vsol.turb, M.vsol.Xt,
+                          M.glob.U, M.glob.dUda, M.glob.alpha, M.isol.uref))
+
+def restore_state(M, s):
+    Istag, M.vsol.str, M.glob.dxda, turb, Xt, U, dUda, alpha, uref = copy.deepcopy(s)
+    u0, u1 = uref
+    set_stag(M, Istag[0], u0, u1)
+    M.vsol.turb, M.vsol.Xt, M.glob.U, M.glob.dUda, M.glob.alpha = turb, Xt, U, dUda, alpha
+    M.glob.conv = True
+
+#-------------------------------------------------------------------------------
+def predict(M):
+    # first-order prediction of the solution after a change in angle of attack
+    da = M.oper.alpha - M.glob.alpha
+    if M.glob.dUda is None or da == 0.: return
+    S = NewtonState(M); S.load()
+    dU = M.glob.dUda[:,S.ord].T*da
+    w = step_limit(S.U, dU, S.turb, 1.)
+    apply_step(S.U, dU, w, S.turb, S.gap, S.N, S.P)
+    S.xt = np.where(S.xt > 0, np.maximum(S.xt + w*da*M.glob.dxda, 1e-9), -1.)
+    S.store()
+    move_stag(M)
+
+#-------------------------------------------------------------------------------
+def move_stag(M, pin=None):
+    # moves the stagnation point to match the edge velocities in M.glob.U
+    # OUTPUT
+    #   M.isol : stagnation point location and everything that depends on it
+    #   M.glob.U : ue changes sign on the nodes that have changed surface
+    N = M.foil.N; ue = M.glob.U[3,:]
+    q = M.isol.sgnue*ue[:N]     # clockwise velocity
+    j = M.isol.Istag[0]
+    if ue[j+1] < 0:             # move to larger s
+        k = np.nonzero(q[j+1:] > 0)[0]
+        assert len(k) > 0, 'no stagnation point found'
+        j = j+k[0]
+    elif ue[j] < 0:             # move to smaller s
+        k = np.nonzero(q[:j+1] < 0)[0]
+        assert len(k) > 0, 'no stagnation point found'
+        j = k[-1]
+    assert 0 < j < N-3, 'stagnation point at the trailing edge'
+    ue[:j+1] = -q[:j+1]; ue[j+1:N] = q[j+1:]
+    umin = 1e-6*M.oper.Vinf
+    # no islands of negative ue away from the stagnation point
+    for i in np.nonzero(ue < umin)[0]:
+        ue[i] = umin if i in (j, j+1) else max(abs(ue[i]), umin)
+    if pin is not None:
+        # stagnation point held just next to node pin (see solve_coupled)
+        j = pin
+        ue[:j+1] = abs(q[:j+1]); ue[j+1:N] = abs(q[j+1:])
+        S = M.foil.s; e = 1e-3
+        ue[j] = ue[j-1]*e*(S[j+1]-S[j])/(S[j]-S[j-1])
+        M.isol.uref = (e, 1-e)
+        set_stag(M, j, e, 1-e)
+        M.isol.sstag_ue = np.zeros(2)
+        return
+    if j != M.isol.Istag[0]: vprint(M.param, 2, '  New stagnation panel = %d %d'%(j, j+1))
+    # node adjacent to the stagnation point whose ue is at the lower limit, if any
+    M.isol.onnode = j if ue[j] <= umin else (j+1 if ue[j+1] <= umin else None)
+    M.isol.uref = (ue[j], ue[j+1])
+    set_stag(M, j, ue[j], ue[j+1])
+
+#-------------------------------------------------------------------------------
+def init_boundary_layer(M):
+    # initializes BL solution on foil and wake by marching with the inviscid edge velocity
+    # OUTPUT
+    #   The state in M.glob.U is filled in for each point
+    stagpoint_find(M)
+    ue = get_ueinv(M)
+    ue = np.maximum(ue, 1e-6*max(abs(ue)))
+    M.glob.U = np.zeros((4,M.glob.Nsys)); M.glob.U[3,:] = ue
+    M.vsol.turb = np.zeros(M.glob.Nsys, dtype=int) # node flag: 0 = lam, 1 = turb
+    M.vsol.str = np.full(2, np.nan)
+    S = NewtonState(M); S.load()
+    n = S.march(False)
+    if n > 0: vprint(M.param, 2, '  BL init: %d stations not converged'%(n))
+    S.store()
+    move_stag(M)
 
 #-------------------------------------------------------------------------------
 def solve_coupled(M):
     # Solves the coupled inviscid and viscous system
     # INPUT
-    #   M  : nfoil class with an inviscid solution
+    #   M  : nfoil class with an inviscid solution, and an initial BL state
     # OUTPUT
     #   M.glob.U : global coupled solution
+    #   returns True if converged
     # DETAILS
-    #   Inviscid solution should exist, and BL variables should be initialized
-    #   The global variables are [th, ds, sa, ue] at every node
-    #   th = momentum thickness; ds = displacement thickness
-    #   sa = amplification factor or sqrt(ctau); ue = edge velocity
-    #   Nsys = N + Nw = total number of unknowns
-    #   ue is treated as a separate variable for improved solver robustness
-    #   The alternative is to eliminate ue, ds and use mass flow (not done here):
-    #     Starting point: ue = uinv + D*m -> ue_m = D
-    #     Since m = ue*ds, we have ds = m/ue = m/(uinv + D*m)
-    #     So, ds_m = diag(1/ue) - diag(ds/ue)*D
-    #     The residual linearization is then: R_m = R_ue*ue_m + R_ds*ds_m
-  
-    # Newton loop
-    nNewton = M.param.niglob  # number of iterations
-    M.glob.conv = False
-    M.glob.realloc = True  # reallocate Jacobian on first iter
-    vprint(M.param,1, '\n <<< Beginning coupled solver iterations >>>')
+    #   The unknowns are [th, ds, sa, ue] at every node: momentum thickness, displacement
+    #   thickness, amplification factor or sqrt(ctau), and edge velocity.
+    #   Each iteration
+    #     1. sweeps the BL equations at (nearly) fixed ue-Hk, so that they are satisfied
+    #        station by station, with the transition location found along the way
+    #     2. takes a Newton step on the coupled system: the BL equations are eliminated
+    #        locally, and a dense N x N system remains for the edge velocity equation
+    #            ue = uinv(alpha) + D*(ue*ds)
 
-    for iNewton in range(nNewton):
-
-        # set up the global system
-        vprint(M.param, 2, 'Building global system')
-        build_glob_sys(M)
-    
-        # compute forces
-        vprint(M.param, 2, 'Calculating force')
-        calc_force(M)
-    
-        # convergence check
-        Rnorm = norm2(M.glob.R)
-        vprint(M.param,1, '\nNewton iteration %d, Rnorm = %.10e'%(iNewton, Rnorm))
-        if (Rnorm < M.param.rtol): 
+    p, oper = M.param, M.oper
+    docl = oper.givencl
+    S = NewtonState(M)
+    vprint(p,1, '\n <<< Beginning coupled solver iterations >>>')
+    dUa = None; nwake = 0; dmax = 1.; pin = None; Ist = []
+    for it in range(p.niglob):
+        S.set_order(); S.load()
+        S.march(True)
+        uei = get_ueinv(M)
+        Rnorm = S.residual(uei, pin is not None)
+        S.store()
+        if docl:
+            force_cl(M)
+            Rnorm = sqrt(Rnorm**2 + (M.post.cl-oper.cltgt)**2)
+        M.glob.Rnorm = Rnorm
+        vprint(p,1, 'Newton iteration %d, Rnorm = %.4e'%(M.glob.niter, Rnorm))
+        if not np.isfinite(Rnorm): return False
+        conv = Rnorm < p.rtol or (dmax < 1e-9 and Rnorm < 1e-7)
+        if conv and docl and abs(oper.alpha-M.isol.alpha_wake) > 1e-3 and nwake < 4:
+            # the angle of attack has changed: rebuild the wake and continue
+            nwake += 1; dmax = 1.
+            build_wake(M); set_wake_gap(M); set_stag(M, S.Istag, *M.isol.uref); S.set_D()
+            continue
+        if conv:
             M.glob.conv = True
             break
-    
-        # solve global system
-        vprint(M.param, 2, 'Solving global system')
-        solve_glob(M)
-    
-        # update the state
-        vprint(M.param, 2, 'Updating the state')
-        update_state(M)
 
-        M.glob.realloc = False  # assume Jacobian will not get reallocated
-        
-        # update stagnation point; Newton still OK; had R_x effects in R_U
-        vprint(M.param, 2, 'Moving stagnation point')
-        if not stagpoint_move(M):
-            vprint(M.param, 1, '** stagpoint_move failed; aborting Newton **')
-            M.glob.conv = False
-            break
-    
-        # update transition
-        vprint(M.param, 2, 'Updating transition')
-        update_transition(M)
-                
-  
-    if (not M.glob.conv): vprint(M.param,1, '\n** Global Newton NOT CONVERGED **\n')
-
+        # Newton step
+        M.glob.niter += 1
+        ua = get_ueinv_alpha(M)
+        dU, dUa, dxt, ok = S.solve(ua, pin is not None)
+        if not ok or not np.all(np.isfinite(dU)): return False
+        w = 1.; da = 0.
+        if docl:
+            I = np.argsort(S.ord)[:S.N]
+            cu = M.post.cl_ue
+            da = (oper.cltgt - M.post.cl - cu @ dU[I,3])/(cu @ dUa[I,3] + M.post.cl_alpha*180/pi)
+            dU = dU + da*dUa
+            if abs(da) > 2*pi/180: w = 2*pi/180/abs(da)
+        w = step_limit(S.U, dU, S.turb, w)
+        dmax = np.max(np.abs(dU[:,:2]/S.U[:,:2])) if w == 1. else 1.
+        if it > 15 and dmax > 1e-3: w *= 0.6 if it % 10 < 5 else 0.9    # break limit cycles
+        vprint(p,3, '  under-relaxation = %.4f'%(w))
+        apply_step(S.U, dU, w, S.turb, S.gap, S.N, S.P)
+        S.xt = np.where(S.xt > 0, np.maximum(S.xt + w*(dxt[:,0]+da*dxt[:,1]), 1e-9), -1.)
+        S.store()
+        if docl:
+            oper.alpha += w*da*180/pi
+            set_gam(M)
+        move_stag(M, pin)
+        # The discrete equations have a small jump when the stagnation point crosses a node.
+        # If the solution lies on it, the stagnation panel alternates forever: hold the
+        # stagnation point at the node, whose ue then follows from stagnation-point flow.
+        Ist.append(M.isol.Istag[0]); L = Ist[-5:]
+        if pin is None and it > 6:
+            if L[0] == L[2] == L[4] and L[1] == L[3] and abs(L[0]-L[1]) == 1: pin = max(L[0], L[1])
+            elif M.isol.onnode is not None: pin = M.isol.onnode
+            if pin is not None:
+                vprint(p, 2, '  stagnation point held at node %d'%(pin))
+                move_stag(M, pin)
+    if M.glob.conv:
+        store_transition(M, S)
+        M.glob.nlim = int(np.sum(S.lim))
+        if M.glob.nlim: vprint(p, 1, '  note: Hk held at its lower limit at %d wake stations'%(M.glob.nlim))
+        M.glob.alpha = oper.alpha
+        if dUa is not None:
+            M.glob.dUda = np.zeros_like(M.glob.U); M.glob.dUda[:,S.ord] = dUa.T*pi/180
+            M.glob.dxda = dxt[:,1]*pi/180
+    return M.glob.conv
 
 #-------------------------------------------------------------------------------
-def update_state(M):
-    # updates state, taking into account physical constraints
+def get_ueinv_alpha(M):
+    # derivative of the inviscid edge velocity w.r.t. the angle of attack (per radian)
+    a = M.oper.alpha; t = np.array([-sind(a), cosd(a)])
+    ua = M.isol.sgnue*(M.isol.gamref @ t)
+    uw = M.isol.uewiref @ t; uw[0] = ua[-1]
+    return np.concatenate((ua, uw))
+
+def force_cl(M):
+    # cl and its derivatives only
+    p = M.param
+    cp, cp_ue = get_cp(M.glob.U[3,:], p.Vinf, p.Minf, p.KTl, p.KTb)
+    M.post.cl, _, _, M.post.cl_alpha, M.post.cl_ue = _calc_force_inviscid_jit(
+        M.foil.x, cp, cp_ue, M.geom.xref, M.oper.alpha, M.geom.chord, M.foil.N)
+
+#-------------------------------------------------------------------------------
+def store_transition(M, S):
+    # stores xi and x/c transition locations; the trailing edge if laminar
+    for si in range(2):
+        xt = S.xt[si]
+        if xt < 0: xt = M.isol.xi[M.vsol.Is[si][-1]]
+        M.vsol.Xt[si,0] = xt
+        s = M.isol.sstag + (xt if si else -xt)
+        M.vsol.Xt[si,1] = np.interp(s, M.foil.s, M.foil.x[0,:])
+        vprint(M.param,1, '  transition on %s side at x=%.5f'%(('lower','upper')[si], M.vsol.Xt[si,1]))
+
+#-------------------------------------------------------------------------------
+def solve_polar(M, alphas, callback=None):
+    # solves a sequence of angles of attack, starting from the one nearest zero lift
+    # and working outwards; each point starts from the previous converged one
     # INPUT
-    #   M  : nfoil class with a valid solution (U) and proposed update (dU)
+    #   alphas   : angles of attack, degrees
+    #   callback : if given, called as callback(M, i) after point i, converged or not;
+    #              if it returns True, the remaining points are skipped (conv False, values nan)
     # OUTPUT
-    #   M.glob.U : updated solution, possibly with a fraction of dU added
-    # DETAILS
-    #   U = U + omega * dU; omega = under-relaxation factor
-    #   Calculates omega to prevent big changes in the state or negative values
-    
-    if (any(np.iscomplex(M.glob.U[2,:]))): raise ValueError('imaginary amp in U')
-    if (any(np.iscomplex(M.glob.dU[2,:]))): raise ValueError('imaginary amp in dU')
-
-    # max ctau
-    It = np.nonzero(M.vsol.turb==True)[0]
-    ctmax = max(M.glob.U[2,It])
-  
-    # starting under-relaxation factor
-    omega = 1.0
-      
-    # first limit theta and delta*
-    for k in range(2):
-        Uk = M.glob.U[k,:]; dUk = M.glob.dU[k,:]
-        # prevent big decreases in th, ds
-        fmin = min(dUk/Uk)  # find most negative ratio
-        om = abs(0.5/fmin) if (fmin < -0.5) else 1.
-        if (om<omega): 
-            omega = om
-            vprint(M.param,3, '  th/ds decrease: omega = %.5f'%(omega))
-  
-    # limit negative amp/ctau
-    Uk = M.glob.U[2,:]; dUk = M.glob.dU[2,:]
-    for i in range(len(Uk)):
-        if (not M.vsol.turb[i]) and (Uk[i]<.2): continue  # do not limit very small amp (too restrictive)
-        if (M.vsol.turb[i]) and (Uk[i]<0.1*ctmax): continue # do not limit small ctau
-        if (Uk[i]==0.) or (dUk[i]==0.): continue
-        if (Uk[i]+dUk[i] < 0):
-            om = 0.8*abs(Uk[i]/dUk[i]); 
-            if (om<omega): 
-                omega = om
-                vprint(M.param,3, '  neg sa: omega = %.5f'%(omega))
-  
-    # prevent big changes in amp
-    I = np.nonzero(M.vsol.turb==False)[0]
-    if (any(np.iscomplex(Uk[I]))): raise ValueError('imaginary amplification')
-    dumax = max(abs(dUk[I]))
-    om = abs(2./dumax) if (dumax>0) else 1.
-    if (om<omega):
-        omega = om
-        vprint(M.param,3, '  amp: omega = %.5f'%(omega))
-    
-    # prevent big changes in ctau
-    I = np.nonzero(M.vsol.turb==True)[0]
-    dumax = max(abs(dUk[I]))
-    om = abs(.05/dumax) if (dumax>0) else 1.
-    if (om<omega):
-        omega = om
-        vprint(M.param,3, '  ctau: omega = %.5f'%(omega))
-  
-    # prevent large ue changes
-    dUk = M.glob.dU[3,:]
-    fmax = max(abs(dUk)/M.oper.Vinf)
-    om = 0.2/fmax if (fmax > 0) else 1.
-    if (om<omega):
-        omega = om
-        vprint(M.param,3, '  ue: omega = %.5f'%(omega))
-  
-    # prevent large alpha changes
-    if (abs(M.glob.dalpha) > 2):
-        omega = min(omega, abs(2/M.glob.dalpha))
-
-    # take the update
-    vprint(M.param,2, '  state update: under-relaxation = %.5f'%(omega))
-    M.glob.U += omega*M.glob.dU
-    M.oper.alpha += omega*M.glob.dalpha
-  
-    # fix bad Hk after the update
-    for si in range(3): # loop over surfaces
-        Hkmin = 1.00005 if (si==2) else 1.02
-        Is = M.vsol.Is[si]  # surface point indices
-        param = build_param(M, si); # get parameter structure
-        for i in range(len(Is)): # loop over points
-            j = Is[i]
-            Uj = M.glob.U[:,j]
-            station_param(M, param, j)
-            bl_param_j = make_bl_param(param)
-            Hk, Hk_U = get_Hk(Uj, bl_param_j)
-            if (Hk < Hkmin):
-                M.glob.U[1,j] += 2.0*(Hkmin-Hk)*M.glob.U[0,j] # U[0,j] is theta
-  
-    # fix negative ctau after the update
-    for ii in range(len(It)):
-        i = It[ii]
-        if (M.glob.U[2,i] < 0): M.glob.U[2,i] = 0.1*ctmax
-  
-    # rebuild inviscid solution (gam, wake) if angle of attack changed
-    if (abs(omega*M.glob.dalpha) > 1e-10): rebuild_isol(M)
-    
-#-------------------------------------------------------------------------------
-def solve_glob(M):
-    # solves global system for the primary variable update dU
-    Nsys = M.glob.Nsys
-    docl = M.oper.givencl
-  
-    # get edge velocity and displacement thickness
-    ue = M.glob.U[3,:]; ds = M.glob.U[1,:]
-    uemax = max(abs(ue))
-    for i in range(len(ue)): ue[i] = max(ue[i], 1e-10*uemax)
-    
-    # inviscid edge velocity on the airfoil and wake
-    ueinv = get_ueinv(M)
-  
-    # Dense global variable Jacobian assembly
-    NN = 4*Nsys + docl
-    R_V = np.zeros((NN, NN))
-  
-    # state indices in the global system
-    Ids = np.arange(1, 4*Nsys, 4)  # delta star indices
-    Iue = np.arange(3, 4*Nsys, 4)  # ue indices
-  
-    # assemble the residual
-    R = np.concatenate((M.glob.R, ue - (ueinv + M.vsol.ue_m @ (ds*ue))))
-  
-    # assemble the Jacobian — R_U is already dense
-    R_V[0:3*Nsys, 0:4*Nsys] = M.glob.R_U
-    
-    # ue equation rows
-    ue_m_dense = M.vsol.ue_m.toarray() if sparse.issparse(M.vsol.ue_m) else M.vsol.ue_m
-    for k in range(Nsys):
-        R_V[3*Nsys + k, 4*k + 3] = 1.0  # identity for ue
-    R_V[3*Nsys:4*Nsys, :][:, Iue] -= ue_m_dense * ds[np.newaxis, :]
-    R_V[3*Nsys:4*Nsys, :][:, Ids] = -ue_m_dense * ue[np.newaxis, :]
-  
-    if (docl):
-        # include cl-alpha residual and Jacobian
-        Rcla, Ru_alpha, Rcla_U = clalpha_residual(M)
-        R = np.append(R, Rcla)
-        R_V[3*Nsys:4*Nsys, 4*Nsys] = Ru_alpha.ravel() if hasattr(Ru_alpha, 'ravel') else Ru_alpha
-        R_V[4*Nsys, :] = Rcla_U.ravel() if hasattr(Rcla_U, 'ravel') else Rcla_U
-  
-    # solve dense system (with fallback for near-singular Jacobians)
-    try:
-        dV = -np.linalg.solve(R_V, R)
-    except np.linalg.LinAlgError:
-        dV, _, _, _ = np.linalg.lstsq(R_V, -R, rcond=None)
-  
-    # store dU, reshaped, in M
-    M.glob.dU = np.reshape(dV[0:4*Nsys], (4, Nsys), order='F')
-    if (docl): M.glob.dalpha = dV[-1]
+    #   dictionary of arrays: alpha, conv, cl, cd, cdf, cdp, cm, xtu, xtl, niter, retrip
+    alphas = np.atleast_1d(np.asarray(alphas, float))
+    keys = ('conv','cl','cd','cdf','cdp','cm','xtu','xtl','niter','retrip')
+    out = {k: np.full(len(alphas), np.nan) for k in keys}
+    order = np.argsort(alphas); a = alphas[order]
+    i0 = int(np.argmin(abs(a)))
+    initbl, givencl = M.oper.initbl, M.oper.givencl
+    M.oper.givencl = False
+    start, stop = None, False
+    for seq in (range(i0, len(a)), range(i0-1, -1, -1)):
+        if start is not None: restore_state(M, start)
+        good = start
+        for i in seq:
+            if stop: break
+            M.oper.alpha = a[i]; M.oper.initbl = good is None
+            M.solve()
+            k = order[i]
+            out['conv'][k], out['niter'][k], out['retrip'][k] = M.glob.conv, M.glob.niter, M.glob.retrip
+            if M.glob.conv:
+                P = M.post
+                for q,v in zip(keys[1:], (P.cl,P.cd,P.cdf,P.cdp,P.cm,M.vsol.Xt[1,1],M.vsol.Xt[0,1])):
+                    out[q][k] = v
+                if M.oper.viscous:
+                    good = save_state(M)
+                    if start is None: start = good
+            if callback is not None and callback(M, int(k)): stop = True
+            if not M.glob.conv and good is not None: restore_state(M, good)
+    out['conv'] = out['conv'] == 1
+    out['alpha'] = alphas
+    M.oper.initbl, M.oper.givencl = initbl, givencl
+    return out
 
 
-   
-#-------------------------------------------------------------------------------
-def clalpha_residual(M):
-    # computes cl constraint (or just prescribed alpha) residual and Jacobian
-    # INPUT
-    #   M  : nfoil class with inviscid solution and post-processed cl_alpha, cl_ue
-    # OUTPUT
-    #   Rcla     : cl constraint residual = cl - cltgt (scalar)
-    #   Ru_alpha : lin of ue residual w.r.t. alpha (Nsys x 1)
-    #   Rcla_U   : lin of cl residual w.r.t state (1 x 4*Nsys)
-    # DETAILS
-    #   Used for cl-constrained mode, with alpha as the extra variable
-    #   Should be called with up-to-date cl and cl linearizations
-  
-    Nsys = M.glob.Nsys    # number of dofs
-    N = M.foil.N          # number of points (dofs) on airfoil
-    alpha = M.oper.alpha  # angle of attack (deg)
-  
-    if (M.oper.givencl):  # cl is prescribed, need to trim alpha    
-        Rcla = M.post.cl - M.oper.cltgt  # cl constraint residual
-        Rcla_U = np.zeros(4*Nsys+1); Rcla_U[-1] = M.post.cl_alpha
-        Rcla_U[3:4*N:4] = M.post.cl_ue  # only airfoil nodes affected 
-        # Ru = ue - [uinv + ue_m*(ds.*ue)], uinv = uinvref*[cos(alpha);sin(alpha)]
-        Ru_alpha = -get_ueinvref(M) @ np.r_[-sind(alpha), cosd(alpha)]*np.pi/180
-    else:     # alpha is prescribed, easy
-        Rcla = 0  # no residual
-        Ru_alpha = np.zeros(Nsys,1)  # not really, but alpha is not changing
-        Rcla_U = np.zeros(4*Nsys+1); Rcla_U[-1] = 1
-        
-    return Rcla, Ru_alpha, Rcla_U
-  
+#===============================================================================
+# POLARS FROM -180 TO 180 DEGREES
+#
+# The computed part of the polar is kept up to shortly after stall.  Beyond that the flow is
+# fully separated and the solver does not apply, so that empirical models are used:
+#   'plate'    normal force of an inclined plate (Hoerner), scaled to the maximum drag
+#   'viterna'  Viterna and Corrigan (1982), completed as in NREL's AirfoilPrep
+# The maximum drag, at +-90 degrees, comes from the leading-edge thickness and trailing-edge
+# angle (Timmer 2020, J. Phys. Conf. Ser. 1618, 052068).
+#===============================================================================
+
+POLAR_METHODS = ('plate', 'viterna')
 
 
-def build_glob_sys(M):
-    Nsys = M.glob.Nsys
-    # Use dense arrays — eliminates all DOK sparse indexing overhead
-    R = np.zeros(3*Nsys)
-    R_U = np.zeros((3*Nsys, 4*Nsys))
-    R_x = np.zeros((3*Nsys, Nsys))
-
-    bl_param_base = make_bl_param(M.param)
-    t, hTE, dtdx, tcp, tdp = TE_info(M.foil.x)
-    
-    for si in range(3):
-        Is = np.array(list(M.vsol.Is[si]), dtype=np.int32)
-        xi = M.isol.xi[Is]
-        N = len(Is)
-        U = M.glob.U[:,Is]
-        Aux = np.zeros(N)
-        if si == 2: Aux[:] = M.vsol.wgap
-        
-        # Local param
-        is_wake = (si == 2)
-        param = BL_Param(is_wake, is_wake, False, bl_param_base.Minf, bl_param_base.Vinf, bl_param_base.muinf, bl_param_base.mu0, bl_param_base.rho0, bl_param_base.H0, bl_param_base.Tsrat, bl_param_base.gam, bl_param_base.KTb, bl_param_base.KTl, bl_param_base.cps, bl_param_base.SlagK, bl_param_base.Dlr, bl_param_base.Cuq, bl_param_base.ncrit, bl_param_base.CtauC, bl_param_base.CtauE, bl_param_base.GA, bl_param_base.GB, bl_param_base.GC)
-
-        i0 = 1 if (si < 2) and (xi[0] < 1e-8*xi[-1]) else 0
-        
-        if (si < 2):
-            Ip = np.array([i0, i0+1])
-            Ust, Ust_U, Ust_x, xst = stagnation_state_jit(U[:,Ip], xi[Ip])
-            param_sim = BL_Param(param.wake, False, True, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-            R1, R1_Ut, R1_x = residual_station_jit(param_sim, np.array([xst, xst]), np.stack((Ust, Ust), axis=-1), Aux[[i0, i0]])
-            R1_Ust = R1_Ut[:,0:4] + R1_Ut[:,4:8]
-            R1_U = np.dot(R1_Ust, Ust_U)
-            R1_x = np.dot(R1_Ust, Ust_x)
-            J = [Is[i0], Is[i0+1]]
-            
-            if (i0 == 1):
-                ig0 = 3*Is[0]
-                R[ig0:ig0+3] = U[0:3,0] - Ust[0:3]
-                R_U[ig0:ig0+3, 4*Is[0]:(4*Is[0]+4)] += np.eye(3,4)
-                R_U[ig0:ig0+3, 4*J[0]:(4*J[0]+4)] -= Ust_U[0:3,0:4]
-                R_U[ig0:ig0+3, 4*J[1]:(4*J[1]+4)] -= Ust_U[0:3,4:8]
-                R_x[ig0:ig0+3, J[0]] -= Ust_x[0:3,0]
-                R_x[ig0:ig0+3, J[1]] -= Ust_x[0:3,1]
-        else:
-            turb_l = bool(M.vsol.turb[M.vsol.Is[0][-1]])
-            turb_u = bool(M.vsol.turb[M.vsol.Is[1][-1]])
-            R1, R1_U = wake_sys_jit(bl_param_base, M.glob.U[:,M.vsol.Is[0][-1]], M.glob.U[:,M.vsol.Is[1][-1]], M.glob.U[:,M.vsol.Is[2][0]], hTE, turb_l, turb_u)
-            J = [M.vsol.Is[0][-1], M.vsol.Is[1][-1], M.vsol.Is[2][0]]
-            R1_x = np.zeros((3,0))
-            param = BL_Param(True, True, False, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-
-        ig0 = 3*Is[i0]
-        R[ig0:ig0+3] = R1
-        for j in range(len(J)):
-            R_U[ig0:ig0+3, 4*J[j]:(4*J[j]+4)] += R1_U[:, 4*j:(4*j+4)]
-            if R1_x.shape[1] > 0: R_x[ig0:ig0+3, J[j]] += R1_x[:, j].ravel()
-
-        for i in range(i0+1, N):
-            Ip = [i-1, i]
-            tran = M.vsol.turb[Is[i-1]] ^ M.vsol.turb[Is[i]]
-            if tran:
-                Ri, Ri_U, Ri_x, xt_val = residual_transition_jit(param, xi[Ip], U[:,Ip], Aux[Ip])
-                M.vsol.xt = xt_val
-                store_transition(M, si, i)
-            else:
-                Ri, Ri_U, Ri_x = residual_station_jit(param, xi[Ip], U[:,Ip], Aux[Ip])
-            
-            ig0 = 3*Is[i]
-            R[ig0:ig0+3] += Ri
-            R_U[ig0:ig0+3, 4*Is[i-1]:(4*Is[i-1]+4)] += Ri_U[:,0:4]
-            R_U[ig0:ig0+3, 4*Is[i  ]:(4*Is[i  ]+4)] += Ri_U[:,4:8]
-            R_x[ig0:ig0+3, Is[i-1]] += Ri_x[:, 0]
-            R_x[ig0:ig0+3, Is[i  ]] += Ri_x[:, 1]
-            if tran: param = BL_Param(param.wake, True, False, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-
-    # include effects of R_x into R_U: R_ue += R_x*x_st*st_ue
-    x_st = -M.isol.sgnue
-    x_st = np.concatenate((x_st, -np.ones(M.wake.N)))
-    R_st = R_x @ x_st  # [3*Nsys] dense matrix-vector product
-    Ist, st_ue = M.isol.Istag, M.isol.sstag_ue
-    
-    # ue column indices: 3, 7, 11, ... = 4*k+3
-    iue0 = 4*Ist[0] + 3
-    iue1 = 4*Ist[1] + 3
-    R_U[:, iue0] += R_st * st_ue[0]
-    R_U[:, iue1] += R_st * st_ue[1]
-
-    # Store as dense arrays (used by solve_glob)
-    M.glob.R = R
-    M.glob.R_U = R_U
-    M.glob.R_x = R_x
+def max_drag(X):
+    """Two-dimensional maximum drag coefficients at +90 and -90 degrees.
+    X: 2 x n coordinates from the trailing edge, lower surface first (M.foil.x, M.geom.xpoint)."""
+    X = np.asarray(X, float); i = int(np.argmin(X[0]))
+    te = 0.5*(X[:, 0]+X[:, -1]); c = te-X[:, i]; L = np.hypot(*c)
+    R = np.array([[c[0], c[1]], [-c[1], c[0]]])/L**2          # chord line along x
+    Y = R @ (X-X[:, i:i+1]); out = []
+    for side, S in ((1, Y[:, i::-1]), (-1, Y[:, i:])):          # upwind surface: lower at +90
+        k = np.argsort(S[0], kind='stable')
+        z = lambda x: np.interp(x, S[0, k], S[1, k])
+        y = abs(z(0.0125)); xe = S[0, k[-1]]
+        b = side*np.degrees(np.arctan2(z(xe)-z(0.95), xe-0.95))    # > 0 if it points to leeward
+        out.append(1.976-5.366*y-(0.05815*y+0.00246)*b)
+    return tuple(out)
 
 
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def stagnation_state_jit(U, x):
-    U1, U2, x1, x2 = U[:,0], U[:,1], x[0], x[1]
-    dx = x2-x1; dx_x1 = -1.0; dx_x2 = 1.0
-    rx = x2/x1; rx_x1 = -rx/x1; rx_x2 = 1.0/x1
-  
-    w1 =  x2/dx; w1_x1 = -w1/dx*dx_x1; w1_x2 = -w1/dx*dx_x2 + 1.0/dx
-    w2 = -x1/dx; w2_x1 = -w2/dx*dx_x1 - 1.0/dx; w2_x2 = -w2/dx*dx_x2
-    Ust = U1*w1 + U2*w2
-  
-    wk1 = rx/dx; wk1_x1 = rx_x1/dx - wk1/dx*dx_x1; wk1_x2 = rx_x2/dx - wk1/dx*dx_x2
-    wk2 = -1.0/(rx*dx); wk2_x1 = -wk2*(rx_x1/rx + dx_x1/dx); wk2_x2 = -wk2*(rx_x2/rx + dx_x2/dx) 
-    K = wk1*U1[3] + wk2*U2[3]
-    K_U = np.array([0,0,0,wk1, 0,0,0,wk2])
-    K_x1 = U1[3]*wk1_x1 + U2[3]*wk2_x1
-    K_x2 = U1[3]*wk1_x2 + U2[3]*wk2_x2
-  
-    xst = 1e-6
-    Ust[3] = K*xst  
-    
-    # Assemble Ust_U (4,8)
-    Ust_U = np.zeros((4,8))
-    # w1 * eye(3,4) for first 4 columns
-    for i in range(3): Ust_U[i, i] = w1
-    # w2 * eye(3,4) for last 4 columns
-    for i in range(3): Ust_U[i, i+4] = w2
-    # K_U * xst for last row
-    for i in range(8): Ust_U[3, i] = K_U[i] * xst
-
-    # Assemble Ust_x (4,2)
-    Ust_x = np.zeros((4,2))
-    for i in range(3):
-        Ust_x[i, 0] = U1[i]*w1_x1 + U2[i]*w2_x1
-        Ust_x[i, 1] = U1[i]*w1_x2 + U2[i]*w2_x2
-    Ust_x[3, 0] = K_x1*xst
-    Ust_x[3, 1] = K_x2*xst
- 
-    return Ust, Ust_U, Ust_x, xst
-
-def stagnation_state(U, x):
-    return stagnation_state_jit(U, x)
+def _plate(a, cdmax):
+    # lift and drag of an inclined plate, 0 < a < 180 degrees; its shape is Hoerner's normal force
+    s = np.sin(np.radians(a)); cn = cdmax*0.505*s/(0.222*s+0.283)
+    return cn*np.cos(np.radians(a)), cn*s
 
 
-#-------------------------------------------------------------------------------
-def thwaites_init(K, nu):
-    # uses Thwaites correlation to initialize first node in stag point flow
-    # INPUT
-    #   K  : stagnation point constant
-    #   nu : kinematic viscosity
-    # OUTPUT
-    #   th : momentum thickness
-    #   ds : displacement thickness
-    # DETAILS
-    #   ue = K*x -> K = ue/x = stag point flow constant
-    #   th^2 = ue^(-6) * 0.45 * nu * int_0^x ue^5 dx = 0.45*nu/(6*K)
-    #   ds = Hstag*th = 2.2*th
-
-    th = np.sqrt(0.45*nu/(6.*K)) # momentum thickness
-    ds = 2.2*th  # displacement thickness
-
-    return th, ds
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def wake_sys_jit(param, Ul, Uu, Uw, hTE, turb_l, turb_u):
-    # Obtain wake shear stress from upper/lower; transition if not turb
-    # param here is base param, we need to adjust turb/wake locally
-    param_loc = BL_Param(False, True, False, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-    
-    if (turb_l): 
-        ctl = Ul[2]
-        ctl_Ul = np.array([0,0,1,0], dtype=np.float64)
-    else: 
-        ctl, ctl_Ul = get_cttr(Ul, param_loc)
-        
-    if (turb_u): 
-        ctu = Uu[2]
-        ctu_Uu = np.array([0,0,1,0], dtype=np.float64)
-    else: 
-        ctu, ctu_Uu = get_cttr(Uu, param_loc)
-        
-    thsum = Ul[0] + Uu[0]  
-    ctw = (ctl*Ul[0] + ctu*Uu[0])/thsum  
-    ctw_Ul = (ctl_Ul*Ul[0] + (ctl - ctw)*np.array([1,0,0,0], dtype=np.float64))/thsum
-    ctw_Uu = (ctu_Uu*Uu[0] + (ctu - ctw)*np.array([1,0,0,0], dtype=np.float64))/thsum
-
-    R = np.array([Uw[0]-(Ul[0]+Uu[0]), Uw[1]-(Ul[1]+Uu[1]+hTE), Uw[2]-ctw])
-    R_Ul = np.zeros((3,4))
-    R_Ul[0,0] = -1.0; R_Ul[1,1] = -1.0
-    for i in range(4): R_Ul[2,i] = -ctw_Ul[i]
-    
-    R_Uu = np.zeros((3,4))
-    R_Uu[0,0] = -1.0; R_Uu[1,1] = -1.0
-    for i in range(4): R_Uu[2,i] = -ctw_Uu[i]
-    
-    R_Uw = np.eye(3,4)
-    
-    R_U = np.zeros((3,12))
-    R_U[:, 0:4] = R_Ul
-    R_U[:, 4:8] = R_Uu
-    R_U[:, 8:12] = R_Uw
-    
-    return R, R_U
-
-def wake_sys(M, param):
-    il = M.vsol.Is[0][-1]
-    iu = M.vsol.Is[1][-1]
-    iw = M.vsol.Is[2][0]
-    Ul = M.glob.U[:,il]
-    Uu = M.glob.U[:,iu]
-    Uw = M.glob.U[:,iw]
-    t, hTE, dtdx, tcp, tdp = TE_info(M.foil.x)
-    turb_l = bool(M.vsol.turb[il])
-    turb_u = bool(M.vsol.turb[iu])
-    bl_param = make_bl_param(param)
-    
-    R, R_U = wake_sys_jit(bl_param, Ul, Uu, Uw, hTE, turb_l, turb_u)
-    J = [il, iu, iw]
-    return R, R_U, J
-  
-
-#-------------------------------------------------------------------------------
-def wake_init(M, ue):
-    # initializes the first point of the wake, using data in M.glob.U
-    # INPUT
-    #   ue  : edge velocity at the wake point
-    # OUTPUT
-    #   Uw  : 4x1 state vector at the wake point
-  
-    iw = M.vsol.Is[2][0]; Uw = M.glob.U[:,iw]  # first wake index, state
-    [R, R_U, J] = wake_sys(M, M.param) # construct the wake system
-    Uw[0:3] -= R; Uw[3] = ue  # solve the wake system, use ue
-    return Uw
-
-
-#-------------------------------------------------------------------------------
-def build_param(M, si):
-    # builds a parameter structure for side is
-    # INPUT
-    #   si  : side number, 0 = lower, 1 = upper, 2 = wake
-    # OUTPUT
-    #   param : M.param structure with side information
-
-    param = copy.deepcopy(M.param)  
-    param.wake = (si == 2)
-    param.turb = param.wake # the wake is fully turbulent
-    param.simi = False # true for similarity station  
-    return param
-
-
-#-------------------------------------------------------------------------------
-def station_param(M, param, i):
-    # modifies parameter structure to be specific for station i
-    # INPUT
-    #   i  : station number (node index along the surface)
-    # OUTPUT
-    #   param : modified parameter structure
-    param.turb = M.vsol.turb[i] # turbulent
-    param.simi = i in M.isol.Istag # similarity
-
-
-#-------------------------------------------------------------------------------
-def init_boundary_layer(M):
-    # initializes BL solution on foil and wake by marching with given edge vel, ue
-    # INPUT
-    #   The edge velocity field ue must be filled in on the airfoil and wake
-    # OUTPUT
-    #   The state in M.glob.U is filled in for each point
-
-    Hmaxl = 3.8 # above this shape param value, laminar separation occurs
-    Hmaxt = 2.5 # above this shape param value, turbulent separation occurs 
-  
-    ueinv = get_ueinv(M) # get inviscid velocity
-
-    M.glob.Nsys = M.foil.N + M.wake.N; # number of global variables (nodes)
-  
-    # do we need to initialize?
-    if (not M.oper.initbl) and isinstance(M.glob.U, np.ndarray) and (M.glob.U.shape[1]==M.glob.Nsys):
-        vprint(M.param,1, '\n <<< Starting with current boundary layer >>> \n')
-        M.glob.U[3,:] = ueinv  # do set a new edge velocity
-        return
-    
-    vprint(M.param,1, '\n <<< Initializing the boundary layer >>> \n')
-  
-    M.glob.U = np.zeros((4,M.glob.Nsys)) # global solution matrix
-    M.vsol.turb = np.zeros(M.glob.Nsys,dtype=int) # node flag: 0 = lam, 1 = turb
-  
-    for si in range(3):  # loop over surfaces
-        vprint(M.param, 3, '\nSide is = %d:\n'%(si))
-        param = build_param(M, si)
-        bl_param_si = make_bl_param(param)
-        Is = M.vsol.Is[si] # surface point indices
-        xi = M.isol.xi[Is] # distance from LE stag point
-        ue = ueinv[Is] # edge velocities
-        N = len(Is) # number of points
-        U = np.zeros((4,N)) # states at all points: [th, ds, sa, ue]
-        Aux = np.zeros(N) # auxiliary data at all points: [wgap]
-    
-        # ensure edge velocities are not tiny
-        uemax = max(abs(ue))
-        for i in range(N): ue[i] = max(ue[i], 1e-8*uemax)
-     
-        # get parameter structure
-        param = build_param(M, si)
-    
-        # set auxiliary data
-        if (si == 2): Aux[:]= M.vsol.wgap
-    
-        # initialize state at first point
-        i0 = 0
-        if (si < 2): 
-
-            # Solve for the stagnation state (Thwaites initialization + Newton)
-            if (xi[0]<1e-8*xi[-1]): K, hitstag = ue[1]/xi[1], True 
-            else: K, hitstag = ue[0]/xi[0], False
-            th, ds = thwaites_init(K, param.mu0/param.rho0)
-            xst = 1.e-6; # small but nonzero
-            Ust = np.array([th, ds, 0, K*xst])
-            nNewton = 20
-            for iNewton in range(nNewton):
-                # call residual at stagnation
-                param.turb, param.simi = False, True  # similarity station flag 
-                bl_param_si_inner = make_bl_param(param)
-                R, R_U, R_x = residual_station_jit(bl_param_si_inner, np.array([xst,xst], dtype=np.float64), np.ascontiguousarray(np.stack((Ust,Ust),axis=-1)), np.zeros(2, dtype=np.float64))
-                param.simi = False
-                if (norm2(R) < 1e-10): break
-                A = R_U[:,4:7] + R_U[:,0:3]; b = -R; dU = np.append(np.linalg.solve(A,b), 0.0)
-                # under-relaxation
-                dm = max(abs(dU[0]/Ust[0]), abs(dU[1]/Ust[1]))
-                omega = 1 if (dm < 0.2) else 0.2/dm
-                dU = dU*omega
-                Ust = Ust + dU
-      
-            # store stagnation state in first one (rarely two) points
-            if (hitstag):
-                U[:,0] = Ust; U[3,0] = ue[0]; i0=1
-            U[:,i0] = Ust; U[3,i0] = ue[i0]
-      
-        else: # wake
-            U[:,0] = wake_init(M, ue[0])  # initialize wake state properly
-            param.turb = True # force turbulent in wake if still laminar
-            M.vsol.turb[Is[0]] = True # wake starts turbulent
-
-        # march over rest of points
-        tran = False # flag indicating that we are at transition
-        i = i0+1
-        while (i<N):
-            Ip = [i-1,i]; # two points involved in the calculation
-            U[:,i] = U[:,i-1]; U[3,i] = ue[i]  # guess = same state, new ue
-            if (tran): # set shear stress at transition interval
-                ct, ct_U = get_cttr(U[:,i], bl_param_si); U[2,i] = ct
-            M.vsol.turb[Is[i]] = (tran or param.turb)  # flag node i as turbulent
-            direct = True  # default is direct mode
-            nNewton, iNswitch = 30, 12
-            for iNewton in range(nNewton):
-        
-                # call residual at this station
-                if (tran): # we are at transition
-                    vprint(param, 4, 'i=%d, residual_transition (iNewton = %d) \n'%(i, iNewton))
-                    try:
-                        R, R_U, R_x = residual_transition(M, param, xi[Ip], U[:,Ip], Aux[Ip])
-                    except:
-                        vprint(param, 1, 'Transition calculation failed in BL init. Continuing.')
-                        M.vsol.xt = 0.5*sum(xi[Ip])
-                        U[:,i] = U[:,i-1]; U[3,i] = ue[i]; U[2,i] = ct
-                        R = 0  # so we move on
-                else:
-                    vprint(param, 4, 'i=%d, residual_station (iNewton = %d)'%(i, iNewton))
-                    R, R_U, R_x = residual_station_jit(bl_param_si, xi[Ip], np.ascontiguousarray(U[:,Ip]), Aux[Ip])
-                if (norm2(R) < 1e-10): break
-        
-                if (direct): # direct mode => ue is prescribed => solve for th, ds, sa
-                    A = R_U[:,4:7]; b = -R; dU = np.append(np.linalg.solve(A,b), 0.0)
-                else: # inverse mode => Hk is prescribed 
-                    Hk, Hk_U = get_Hk(U[:,i], bl_param_si)
-                    A = np.vstack((R_U[:,4:8], Hk_U)); b = np.r_[-R, Hktgt-Hk]
-                    dU = np.linalg.solve(A,b)
-          
-                # under-relaxation
-                dm = max(abs(dU[0]/U[0,i-1]), abs(dU[1]/U[1,i-1]))
-                if (not direct): dm = max(dm, abs(dU[3]/U[3,i-1]))
-                if (param.turb): dm = max(dm, abs(dU[2]/U[2,i-1]))
-                elif (direct): dm = max(dm, abs(dU[2]/10.0)) 
-
-                omega = 0.3/dm if (dm > 0.3) else 1.0
-                dU = dU*omega
-
-                # trial update
-                Ui = U[:,i] + dU
-        
-                # clip extreme values
-                if (param.turb): Ui[2] = max(min(Ui[2], 0.3), 1e-7)
-        
-                # check if about to separate
-                Hmax = Hmaxt if (param.turb) else Hmaxl
-                Hk, Hk_U = get_Hk(Ui, bl_param_si)
-
-                if (direct) and ((Hk>Hmax) or (iNewton > iNswitch)):
-                    # no update; need to switch to inverse mode: prescribe Hk
-                    direct = False
-                    vprint(param, 2, '** switching to inverse: i=%d, iNewton=%d'%(i, iNewton))
-                    [Hk,Hk_U] = get_Hk(U[:,i-1], bl_param_si); Hkr = (xi[i]-xi[i-1])/U[0,i-1]
-                    if (param.wake):
-                        H2 = Hk 
-                        for k in range(6): H2 -= (H2+0.03*Hkr*(H2-1.0)**3-Hk)/(1.0+0.09*Hkr*(H2-1.0)**2)
-                        Hktgt = max(H2, 1.01)
-                    elif (param.turb): Hktgt = Hk - 0.15*Hkr  # turb: decrease in Hk
-                    else: Hktgt = Hk + 0.03*Hkr # lam: increase in Hk 
-                    if (not param.wake): Hktgt = max(Hktgt, Hmax)
-                    if (iNewton > iNswitch): # reinit 
-                        U[:,i] = U[:,i-1]
-                        U[3,i] = ue[i]
-                else: U[:,i] = Ui  # take the update
-
-
-            if (iNewton >= nNewton-1):
-                vprint(param, 1, '** BL init not converged: si=%d, i=%d **\n'%(si, i))
-                # extrapolate values
-                U[:,i] = U[:,i-1]; U[3,i] = ue[i]
-                if (si<3):
-                    U[0,i] = U[0,i-1]*(xi[i]/xi[i-1])**.5
-                    U[1,i] = U[1,i-1]*(xi[i]/xi[i-1])**.5
-                else:
-                    rlen = (xi[i]-xi[i-1])/(10.*U[1,i-1])
-                    U[1,i] = (U[1,i-1] + U[0,i-1]*rlen)/(1.+rlen)  # TODO check on this extrap
-
-      
-            # check for transition (natural or forced)
-            if (not param.turb) and (not tran):
-                # Natural transition: amplification exceeds ncrit
-                if U[2,i] > param.ncrit:
-                    vprint(param,2, 'Identified natural transition at (si=%d, i=%d): n=%.5f, ncrit=%.5f\n'%(si, i, U[2,i], param.ncrit))
-                    tran = True
-                # Forced transition: x/c exceeds xft threshold
-                elif si < 2:  # only on airfoil surfaces, not wake
-                    j = Is[i]
-                    xc = M.foil.x[0, j]  # x/c coordinate of this station
-                    xft = M.param.xftu if si == 1 else M.param.xftl
-                    if xft < 1.0 and xc >= xft:
-                        vprint(param,2, 'Forced transition at (si=%d, i=%d): x/c=%.5f >= xft=%.5f\n'%(si, i, xc, xft))
-                        tran = True
-                if tran:
-                    continue # redo station with transition
-      
-            if (tran):
-                store_transition(M, si, i)  # store transition location
-                param.turb = True; tran = False  # turbulent after transition
-
-            i += 1  # next point
-
-        # store states
-        M.glob.U[:,Is] = U
-
-#-------------------------------------------------------------------------------
-def store_transition(M, si, i):
-    # stores xi and x transition locations using current M.vsol.xt 
-    # INPUT
-    #   si,i : side,station number
-    # OUTPUT
-    #   M.vsol.Xt stores the transition location s and x values
-  
-    xt = M.vsol.xt;
-    i0, i1 = M.vsol.Is[si][i-1], M.vsol.Is[si][i] # pre/post transition nodes
-    xi0, xi1 = M.isol.xi[i0], M.isol.xi[i1]  # xi (s) locations at nodes
-    assert ((i0<M.foil.N) and (i1<M.foil.N)), 'Can only store transition on airfoil'
-    x0, x1 = M.foil.x[0,i0], M.foil.x[0,i1]  # x locations at nodes
-    if ((xt<xi0) or (xt>xi1)):
-        vprint(M.param,1, 'Warning: transition (%.3f) off interval (%.3f,%.3f)!'%(xt, xi0, xi1))
-    M.vsol.Xt[si,0] = xt  # xi location
-    M.vsol.Xt[si,1] = x0 + (xt-xi0)/(xi1-xi0)*(x1-x0) # x location
-    slu = ['lower', 'upper']
-    vprint(M.param,1, '  transition on %s side at x=%.5f'%(slu[si], M.vsol.Xt[si,1]))
-
-
-#-------------------------------------------------------------------------------
-def update_transition(M):
-    # updates transition location using current state
-    # INPUT
-    #   a valid state in M.glob.U
-    # OUTPUT
-    #   M.vsol.turb : updated with latest lam/turb flags for each node
-    #   M.glob.U    : updated with amp factor or shear stress as needed at each node
-  
-    for si in range(2):  # loop over lower/upper surfaces
-    
-        Is = M.vsol.Is[si]  # surface point indices
-        N = len(Is) # number of points
-
-        # get parameter structure
-        param = build_param(M, si)
-    
-        # current last laminar station
-        for ilam0 in range(N):
-            if (M.vsol.turb[Is[ilam0]]): 
-                ilam0 -=1
-                break
-        
-        # current amp/ctau solution (so we do not change it unnecessarily)
-        sa = M.glob.U[2,Is].copy()
-    
-        # march amplification equation to get new last laminar station
-        ilam = march_amplification(M, si)
-    
-        if (ilam == ilam0):
-            M.glob.U[2,Is] = sa[:]  # no change
-            continue
-    
-        vprint(param, 2, '  Update transition: last lam [%d]->[%d]'%(ilam0, ilam))
-    
-        if (ilam < ilam0):
-            # transition is now earlier: fill in turb between [ilam+1, ilam0]
-            param.turb = True
-            bl_param_turb = make_bl_param(param)
-            sa0, temp = get_cttr(M.glob.U[:,Is[ilam+1]], bl_param_turb)
-            sa1 = M.glob.U[2,Is[ilam0+1]] if (ilam0<N-1) else sa0
-            xi = M.isol.xi[Is]
-            dx = xi[min(ilam0+1,N-1)]-xi[ilam+1]
-            for i in range(ilam+1, ilam0+1):
-                f = 0 if (dx==0) or (i==ilam+1) else (xi[i]-xi[ilam+1])/dx
-                if ((ilam+1) == ilam0): f = 1
-                M.glob.U[2,Is[i]] = sa0 + f*(sa1-sa0)
-                assert M.glob.U[2,Is[i]] > 0, 'negative ctau in update_transition'
-                M.vsol.turb[Is[i]] = True
-
-        elif (ilam > ilam0):
-            # transition is now later: lam already filled in; leave turb alone
-            for i in range(ilam0,ilam+1): M.vsol.turb[Is[i]] = False
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def march_amplification_jit(U, xi_Is, turb, param):
-    N = U.shape[1]
-    U[2,0] = 0.
-    i = 1
-    while (i < N):
-        U1 = U[:,i-1]
-        U2_val = U[:,i].copy()
-        if turb[i]: U2_val[2] = U1[2]*1.01
-        dx = xi_Is[i] - xi_Is[i-1]
-        
-        nNewton = 20
-        for iNewton in range(nNewton):
-            damp1, damp1_U1 = get_damp(U1, param)
-            damp2, damp2_U2 = get_damp(U2_val, param)
-            damp, damp_U = upwind(0.5, np.zeros(8, dtype=np.float64), damp1, damp1_U1, damp2, damp2_U2)
-          
-            Ramp = U2_val[2] - U1[2] - damp*dx
-            if (abs(Ramp)<1e-12): break
-            Ramp_U = np.array([0,0,-1,0, 0,0,1,0], dtype=np.float64) - damp_U*dx
-            dU = -Ramp/Ramp_U[6]
-            omega = 1.0; dmax = 0.5*(1.01-iNewton/nNewton)
-            if (abs(dU) > dmax): omega = dmax/abs(dU)
-            U2_val[2] += omega*dU
-
-        if (U2_val[2] > param.ncrit):
-            break
-        else:
-            U[2,i] = U2_val[2]
-
-        i += 1
-    return (i-1)
-
-def march_amplification(M, si):
-    Is = M.vsol.Is[si]
-    U_sub = M.glob.U[:,Is].copy() # Copy to avoid mutation issues until correct
-    xi_sub = M.isol.xi[Is]
-    turb_sub = M.vsol.turb[Is]
-    bl_param = make_bl_param(M.param)
-    
-    # We need to ensure we pass the correct side-specific parameters
-    # The original build_param(M, si) logic:
-    param_loc = BL_Param(bool(si==2), bool(si==2), False, bl_param.Minf, bl_param.Vinf, bl_param.muinf, bl_param.mu0, bl_param.rho0, bl_param.H0, bl_param.Tsrat, bl_param.gam, bl_param.KTb, bl_param.KTl, bl_param.cps, bl_param.SlagK, bl_param.Dlr, bl_param.Cuq, bl_param.ncrit, bl_param.CtauC, bl_param.CtauE, bl_param.GA, bl_param.GB, bl_param.GC)
-
-    ilam = march_amplification_jit(U_sub, xi_sub, turb_sub, param_loc)
-    
-    # Update M.glob.U with the calculated amplification factors
-    M.glob.U[2,Is] = U_sub[2,:]
-    
-    return ilam
-  
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def residual_transition_jit(param, x, U, Aux):
-    U1 = U[:,0]; U2 = U[:,1]; sa = U[2,:]
-    Z = np.zeros(4)
-    x1 = x[0]; x2 = x[1]; dx = x2-x1
-    xt = x1 + 0.5*dx 
-    ncrit = param.ncrit
-    nNewton = 20
-    for iNewton in range(nNewton):
-        w2 = (xt-x1)/dx; w1 = 1.-w2
-        Ut = w1*U1 + w2*U2; Ut_xt = (U2-U1)/dx
-        Ut[2] = ncrit; Ut_xt[2] = 0.
-        damp1, damp1_U1 = get_damp(U1, param)
-        dampt, dampt_Ut = get_damp(Ut, param); dampt_Ut[2] = 0.
-        Rxt = ncrit - sa[0] - 0.5*(xt-x1)*(damp1 + dampt)
-        Rxt_xt = -0.5*(damp1+dampt) - 0.5*(xt-x1)*np.dot(dampt_Ut,Ut_xt)
-        dxt = -Rxt/Rxt_xt
-        dmax = 0.2*dx*(1.1-iNewton/nNewton)
-        if (abs(dxt)>dmax): dxt = dxt*dmax/abs(dxt)
-        if (abs(Rxt) < 1e-10): break
-        if (iNewton<nNewton): xt += dxt
-
-    Rxt_U = -0.5*(xt-x1)*np.concatenate((damp1_U1+dampt_Ut*w1, dampt_Ut*w2)); Rxt_U[2] -= 1.
-    Ut_x1 = (U2-U1)*(w2-1)/dx; Ut_x2 = (U2-U1)*(-w2)/dx
-    Ut_x1[2] = 0; Ut_x2[2] = 0
-    Rxt_x1 = 0.5*(damp1+dampt) - 0.5*(xt-x1)*np.dot(dampt_Ut,Ut_x1)
-    Rxt_x2 = - 0.5*(xt-x1)*np.dot(dampt_Ut,Ut_x2)
-  
-    xt_U = -Rxt_U/Rxt_xt
-    xt_x1 = -Rxt_x1/Rxt_xt; xt_x2 = -Rxt_x2/Rxt_xt
-    Ut_x1 += Ut_xt*xt_x1
-    Ut_x2 += Ut_xt*xt_x2
-    Ut_U1 = w1*np.eye(4) + np.outer((U2-U1),xt_U[0:4])/dx
-    Ut_U2 = w2*np.eye(4) + np.outer((U2-U1),xt_U[4:8])/dx
-    Utl = Ut.copy(); Utl_U1 = Ut_U1.copy(); Utl_U2 = Ut_U2.copy(); Utl_x1 = Ut_x1.copy(); Utl_x2 = Ut_x2.copy();
-    Utl[2] = ncrit; Utl_U1[2,:] = Z; Utl_U2[2,:] = Z; Utl_x1[2] = 0; Utl_x2[2] = 0;
-    Utt = Ut.copy(); Utt_U1 = Ut_U1.copy(); Utt_U2 = Ut_U2.copy(); Utt_x1 = Ut_x1.copy(); Utt_x2 = Ut_x2.copy();
-    param_turb = BL_Param(param.wake, True, param.simi, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-    cttr, cttr_Ut = get_cttr(Ut, param_turb)
-    Utt[2] = cttr; Utt_U1[2,:] = np.dot(cttr_Ut, Ut_U1); Utt_U2[2,:] = np.dot(cttr_Ut, Ut_U2)
-    Utt_x1[2] = np.dot(cttr_Ut,Ut_x1); Utt_x2[2] = np.dot(cttr_Ut,Ut_x2)
-  
-    param_lam = BL_Param(param.wake, False, param.simi, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-    Rl, Rl_U, Rl_x = residual_station_jit(param_lam, np.array([x1,xt]), np.stack((U1,Utl),axis=-1), Aux)
-    param_turb_real = BL_Param(param.wake, True, param.simi, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-    Rt, Rt_U, Rt_x = residual_station_jit(param_turb_real, np.array([xt,x2]), np.stack((Utt,U2),axis=-1), Aux)
-    R = Rl + Rt
-    R_U1 = Rl_U[:,0:4] + np.dot(Rl_U[:,4:8],Utl_U1) + np.outer(Rl_x[:,1],xt_U[0:4]) + np.dot(Rt_U[:,0:4],Utt_U1) + np.outer(Rt_x[:,0], xt_U[0:4])
-    R_U2 = np.dot(Rl_U[:,4:8],Utl_U2) + np.outer(Rl_x[:,1], xt_U[4:8]) + np.dot(Rt_U[:,0:4],Utt_U2) + Rt_U[:,4:8] + np.outer(Rt_x[:,0], xt_U[4:8])
-    R_U = np.hstack((R_U1, R_U2))
-    R_x = np.stack((Rl_x[:,0] + Rl_x[:,1]*xt_x1 + Rt_x[:,0]*xt_x1 + np.dot(Rl_U[:,4:8],Utl_x1) + np.dot(Rt_U[:,0:4],Utt_x1),
-                    Rt_x[:,1] + Rl_x[:,1]*xt_x2 + Rt_x[:,0]*xt_x2 + np.dot(Rl_U[:,4:8],Utl_x2) + np.dot(Rt_U[:,0:4],Utt_x2)), axis=-1)
-    return R, R_U, R_x, xt
-
-def residual_transition(M, param, x, U, Aux):
-    bl_param = make_bl_param(param)
-    R, R_U, R_x, xt = residual_transition_jit(bl_param, x, U, Aux)
-    M.vsol.xt = xt
-    return R, R_U, R_x
-                   
-    return R, R_U, R_x
-  
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def residual_station_jit(param, x, Uin, Aux):
-    # calculates the viscous residual at one non-transition station
-    # INPUT
-    #   param : BL_Param namedtuple
-    #   x     : 2x1 vector, [x1, x2], containing xi values at the points
-    #   U     : 4x2 matrix, [U1, U2], containing the states at the points
-    #   Aux   : ()x2 matrix, [Aux1, Aux2] of auxiliary data at the points
-    # OUTPUT
-    #   R     : 3x1 residual vector (mom, shape-param, amp/lag)
-    #   R_U   : 3x8 residual Jacobian, [R_U1, R_U2]
-    #   R_x   : 3x2 residual linearization w.r.t. x, [R_x1, R_x2]
-
-    U = Uin.copy()
-    U[1,:] -= Aux
-    U1 = U[:,0]; U2 = U[:,1]; Um = 0.5*(U1+U2)
-    th = U[0,:]; ds = U[1,:]; sa = U[2,:] 
-  
-    uk1, uk1_u = get_uk(U1[3], param)
-    uk2, uk2_u = get_uk(U2[3], param)
-    
-    thlog = np.log(th[1]/th[0])
-    thlog_U = np.array([-1./th[0],0,0,0, 1./th[1],0,0,0])
-    uelog = np.log(uk2/uk1)
-    uelog_U = np.array([0,0,0,-uk1_u/uk1, 0,0,0,uk2_u/uk2])
-    xlog = np.log(x[1]/x[0]); xlog_x = np.array([-1./x[0], 1./x[1]])
-    dx = x[1]-x[0]; dx_x = np.array([-1., 1.])
-  
-    upw, upw_U = get_upw(U1, U2, param)
-  
-    H1, H1_U1 = get_H(U1)
-    H2, H2_U2 = get_H(U2)
-    H = 0.5*(H1+H2)
-    H_U = 0.5*np.concatenate((H1_U1, H2_U2))
-  
-    Hs1, Hs1_U1 = get_Hs(U1, param)
-    Hs2, Hs2_U2 = get_Hs(U2, param)
-    Hs, Hs_U = upwind(0.5, np.zeros(8), Hs1, Hs1_U1, Hs2, Hs2_U2)  
-  
-    Hslog = np.log(Hs2/Hs1)
-    Hslog_U = np.concatenate((-1./Hs1*Hs1_U1, 1./Hs2*Hs2_U2))
-  
-    if (param.simi):
-        thlog = 0.; thlog_U *= 0.
-        Hslog = 0.; Hslog_U *= 0.
-        uelog = 1.; uelog_U *= 0.
-        xlog = 1.; xlog_x = np.array([0., 0.])
-        dx = 0.5*(x[0]+x[1]); dx_x = np.array([0.5,0.5])
-    
-    Hw1, Hw1_U1 = get_Hw(U1, Aux[0])
-    Hw2, Hw2_U2 = get_Hw(U2, Aux[1])
-    Hw = 0.5*(Hw1 + Hw2)
-    Hw_U = 0.5*np.concatenate((Hw1_U1, Hw2_U2))
-  
-    if (param.turb):
-        salog = np.log(sa[1]/sa[0])
-        salog_U = np.array([0,0,-1./sa[0],0, 0,0,1./sa[1],0])
-    
-        de1, de1_U1 = get_de(U1, param)
-        de2, de2_U2 = get_de(U2, param)
-        de, de_U = upwind(0.5, np.zeros(8), de1, de1_U1, de2, de2_U2)
-    
-        Us1, Us1_U1 = get_Us(U1, param)
-        Us2, Us2_U2 = get_Us(U2, param)
-        Us, Us_U = upwind(0.5, np.zeros(8), Us1, Us1_U1, Us2, Us2_U2)
-    
-        Hk1, Hk1_U1 = get_Hk(U1, param)
-        Hk2, Hk2_U2 = get_Hk(U2, param)
-        Hk, Hk_U = upwind(upw, upw_U, Hk1, Hk1_U1, Hk2, Hk2_U2)
-        
-        Ret1, Ret1_U1 = get_Ret(U1, param)
-        Ret2, Ret2_U2 = get_Ret(U2, param)
-        Ret, Ret_U = upwind(0.5, np.zeros(8), Ret1, Ret1_U1, Ret2, Ret2_U2)
-    
-        cf1, cf1_U1 = get_cf(U1, param)
-        cf2, cf2_U2 = get_cf(U2, param)
-        cf, cf_U = upwind(upw, upw_U, cf1, cf1_U1, cf2, cf2_U2)
-    
-        dsa = 0.5*(ds[0] + ds[1])
-        dsa_U = 0.5*np.array([0,1,0,0, 0,1,0,0])
-    
-        uq, uq_U = get_uq_jit(dsa, dsa_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, param)
-    
-        cteq1, cteq1_U1 = get_cteq(U1, param)
-        cteq2, cteq2_U2 = get_cteq(U2, param)
-        cteq, cteq_U = upwind(upw, upw_U, cteq1, cteq1_U1, cteq2, cteq2_U2)
-
-        saa, saa_U = upwind(upw, upw_U, sa[0], np.array([0,0,1,0]), sa[1], np.array([0,0,1,0]))
-    
-        Klag = param.SlagK
-        beta = param.GB
-        Clag = Klag/beta*1./(1.+Us)
-        Clag_U = -Clag/(1.0+Us)*Us_U
-    
-        ald = 1.0;
-        if (param.wake): ald = param.Dlr
-    
-        Rlag = Clag*(cteq-ald*saa)*dx - 2*de*salog + 2.0*de*(uq*dx-uelog)*param.Cuq
-        Rlag_U = Clag_U*(cteq-ald*saa)*dx + Clag*(cteq_U-ald*saa_U)*dx \
-            - 2*de_U*salog - 2*de*salog_U \
-            + 2*de_U*(uq*dx-uelog)*param.Cuq + 2*de*(uq_U*dx-uelog_U)*param.Cuq
-        Rlag_x = Clag*(cteq-ald*saa)*dx_x + 2*de*uq*dx_x
+def _side(a, cl, cd, xcp, cdmax, method, astep, cl180, cd180):
+    # extends one side of the polar; angles, lift and separation measured towards that side.
+    # Returns angles beyond the last point given, cl, cd and centre of pressure
+    aj, clj, cdj = a[-1], cl[-1], cd[-1]
+    n = np.arange(np.floor(aj/astep)*astep+astep, 180+0.5*astep, astep); n = n[(n > aj+0.25*astep) & (n < 180)]
+    n = np.r_[n, 180.]
+    r = np.radians(n); rj = np.radians(aj)
+    d = 180-n; w = 1/(1+(d/10)**4)                              # attached reversed flow near 180
+    if method == 'viterna':
+        A2 = (clj-cdmax*np.sin(rj)*np.cos(rj))*np.sin(rj)/np.cos(rj)**2
+        B2 = (cdj-cdmax*np.sin(rj)**2)/np.cos(rj)
+        def vit(q):
+            q = np.maximum(q, 1e-3)
+            return 0.5*cdmax*np.sin(2*q)+A2*np.cos(q)**2/np.sin(q), cdmax*np.sin(q)**2+B2*np.cos(q)
+        L, Dr = vit(r); L2, D2 = vit(np.maximum(np.pi-r, rj))
+        back = n > 90
+        L = np.where(back, -0.7*L2, L); Dr = np.where(back, D2, Dr)
+        rev = n > 180-aj                                        # linear lift down to zero at 180
+        L = np.where(rev, -0.7*clj*(180-n)/aj, L)
+        Dr = np.where(rev, cd180+(cdj-cd180)*np.sin(np.pi-r)**2/np.sin(rj)**2, Dr)
     else:
-        if (param.simi):
-            Rlag = sa[0] + sa[1] 
-            Rlag_U = np.array([0.0,0.0,1.0,0.0, 0.0,0.0,1.0,0.0], dtype=np.float64)
-            Rlag_x = np.array([0.0,0.0], dtype=np.float64)
-        else:
-            damp1, damp1_U1 = get_damp(U1, param)
-            damp2, damp2_U2 = get_damp(U2, param)
-            damp, damp_U = upwind(0.5, np.zeros(8), damp1, damp1_U1, damp2, damp2_U2)
-            Rlag = sa[1] - sa[0] - damp*dx
-            Rlag_U = np.array([0,0,-1,0, 0,0,1,0], dtype=np.float64) - damp_U*dx
-            Rlag_x = -damp*dx_x
-  
-    Ms1, Ms1_U1 = get_Mach2(U1, param)
-    Ms2, Ms2_U2 = get_Mach2(U2, param)
-    Ms, Ms_U = upwind(0.5, np.zeros(8, dtype=np.float64), Ms1, Ms1_U1, Ms2, Ms2_U2)
-  
-    cfxt1, cfxt1_U1, cfxt1_x1 = get_cfxt_jit(U1, x[0], param)
-    cfxt2, cfxt2_U2, cfxt2_x2 = get_cfxt_jit(U2, x[1], param)
-    cfxtm, cfxtm_Um, cfxtm_xm = get_cfxt_jit(Um, 0.5*(x[0]+x[1]), param)
-    cfxt = 0.25*cfxt1 + 0.5*cfxtm + 0.25*cfxt2
-    cfxt_U = 0.25*np.concatenate((cfxt1_U1+cfxtm_Um, cfxtm_Um+cfxt2_U2))
-    cfxt_x = 0.25*np.array([cfxt1_x1+cfxtm_xm, cfxtm_xm+cfxt2_x2])
-  
-    Rmom = thlog + (2.0+H+Hw-Ms)*uelog - 0.5*xlog*cfxt
-    Rmom_U = thlog_U + (H_U+Hw_U-Ms_U)*uelog + (2.0+H+Hw-Ms)*uelog_U - 0.5*xlog*cfxt_U
-    Rmom_x = -0.5*xlog_x*cfxt - 0.5*xlog*cfxt_x
-
-    cDixt1, cDixt1_U1, cDixt1_x1 = get_cDixt_jit(U1, x[0], param)
-    cDixt2, cDixt2_U2, cDixt2_x2 = get_cDixt_jit(U2, x[1], param)
-    cDixt, cDixt_U = upwind(upw, upw_U, cDixt1, cDixt1_U1, cDixt2, cDixt2_U2)
-    cDixt_x = np.array([(1.-upw)*cDixt1_x1, upw*cDixt2_x2])
-  
-    cfxtu, cfxtu_U = upwind(upw, upw_U, cfxt1, cfxt1_U1, cfxt2, cfxt2_U2)
-    cfxtu_x = np.array([(1.-upw)*cfxt1_x1, upw*cfxt2_x2])
-  
-    Hss1, Hss1_U1 = get_Hss(U1, param)
-    Hss2, Hss2_U2 = get_Hss(U2, param)
-    Hss, Hss_U = upwind(0.5, np.zeros(8), Hss1, Hss1_U1, Hss2, Hss2_U2)
-  
-    Rshape = Hslog + (2.0*Hss/Hs + 1.0-H-Hw)*uelog + xlog*(0.5*cfxtu - cDixt)
-    Rshape_U = Hslog_U + (2.0*Hss_U/Hs - 2.0*Hss/Hs**2*Hs_U -H_U - Hw_U)*uelog \
-        + (2.0*Hss/Hs + 1.0-H-Hw)*uelog_U + xlog*(0.5*cfxtu_U - cDixt_U)
-    Rshape_x = xlog_x*(0.5*cfxtu - cDixt) + xlog*(0.5*cfxtu_x - cDixt_x)
-  
-    R = np.array([Rmom, Rshape, Rlag])
-    R_U = np.vstack((Rmom_U, Rshape_U, Rlag_U))
-    R_x = np.vstack((Rmom_x, Rshape_x, Rlag_x))
-
-    return R, R_U, R_x
-
-def residual_station(param, x, Uin, Aux):
-    # original wrapper for residual_station_jit
-    bl_param = make_bl_param(param)
-    return residual_station_jit(bl_param, x, Uin, Aux)
-    # DETAILS
-    #   The input states are U = [U1, U2], each with th,ds,sa,ue
-
-    # so that we do not overwrite Uin
-    U = Uin.copy()
-
-    # modify ds to take out wake gap (in Aux) for all calculations below
-    U[1,:] -= Aux
-  
-    # states
-    U1 = U[:,0]; U2 = U[:,1]; Um = 0.5*(U1+U2)
-    th = U[0,:]; ds = U[1,:]; sa = U[2,:] 
-  
-    # speed needs compressibility correction
-    uk1, uk1_u = get_uk(U1[3],param)
-    uk2, uk2_u = get_uk(U2[3],param)
-    
-    # log changes
-    thlog = np.log(th[1]/th[0])
-    thlog_U = np.r_[-1./th[0],0,0,0, 1./th[1],0,0,0]
-    uelog = np.log(uk2/uk1)
-    uelog_U = np.r_[0,0,0,-uk1_u/uk1, 0,0,0,uk2_u/uk2]
-    xlog = np.log(x[1]/x[0]); xlog_x = np.r_[-1./x[0], 1./x[1]]
-    dx = x[1]-x[0]; dx_x = np.r_[-1., 1.]
-  
-    # upwinding factor
-    upw, upw_U = get_upw(U1, U2, param)
-  
-    # shape parameter
-    H1, H1_U1 = get_H(U1)
-    H2, H2_U2 = get_H(U2)
-    H = 0.5*(H1+H2)
-    H_U = 0.5*np.r_[H1_U1, H2_U2]
-  
-    # Hstar = KE shape parameter, averaged
-    Hs1, Hs1_U1 = get_Hs(U1, param)
-    Hs2, Hs2_U2 = get_Hs(U2, param)
-    Hs, Hs_U = upwind(0.5, 0, Hs1, Hs1_U1, Hs2, Hs2_U2)  
-  
-    # log change in Hstar
-    Hslog = np.log(Hs2/Hs1)
-    Hslog_U = np.r_[-1./Hs1*Hs1_U1, 1./Hs2*Hs2_U2]
-  
-    # similarity station is special: U1 = U2, x1 = x2
-    if (param.simi):
-        thlog = 0.; thlog_U *= 0.
-        Hslog = 0.; Hslog_U *= 0.
-        uelog = 1.; uelog_U *= 0.
-        xlog = 1.; xlog_x = np.r_[0., 0.]
-        dx = 0.5*(x[0]+x[1]); dx_x = np.r_[0.5,0.5]
-    
-    # Hw = wake shape parameter
-    Hw1, Hw1_U1 = get_Hw(U1, Aux[0])
-    Hw2, Hw2_U2 = get_Hw(U2, Aux[1])
-    Hw = 0.5*(Hw1 + Hw2)
-    Hw_U = 0.5*np.r_[Hw1_U1, Hw2_U2]
-  
-    # set up shear lag or amplification factor equation
-    if (param.turb):
-
-        # log change of root shear stress coeff
-        salog = np.log(sa[1]/sa[0])
-        salog_U = np.r_[0,0,-1./sa[0],0, 0,0,1./sa[1],0]
-    
-        # BL thickness measure, averaged
-        de1, de1_U1 = get_de(U1, param)
-        de2, de2_U2 = get_de(U2, param)
-        de, de_U = upwind(0.5, 0, de1, de1_U1, de2, de2_U2)
-    
-        # normalized slip velocity, averaged
-        Us1, Us1_U1 = get_Us(U1, param)
-        Us2, Us2_U2 = get_Us(U2, param)
-        Us, Us_U = upwind(0.5, 0, Us1, Us1_U1, Us2, Us2_U2)
-    
-        # Hk, upwinded
-        Hk1, Hk1_U1 = get_Hk(U1, param)
-        Hk2, Hk2_U2 = get_Hk(U2, param)
-        Hk, Hk_U = upwind(upw, upw_U, Hk1, Hk1_U1, Hk2, Hk2_U2)
-        
-        # Re_theta, averaged
-        Ret1, Ret1_U1 = get_Ret(U1, param)
-        Ret2, Ret2_U2 = get_Ret(U2, param)
-        Ret, Ret_U = upwind(0.5, 0, Ret1, Ret1_U1, Ret2, Ret2_U2)
-    
-        # skin friction, upwinded
-        cf1, cf1_U1 = get_cf(U1, param)
-        cf2, cf2_U2 = get_cf(U2, param)
-        cf, cf_U = upwind(upw, upw_U, cf1, cf1_U1, cf2, cf2_U2)
-    
-        # displacement thickness, averaged
-        dsa = 0.5*(ds[0] + ds[1])
-        dsa_U = 0.5*np.r_[0,1,0,0, 0,1,0,0]
-    
-        # uq = equilibrium 1/ue * due/dx
-        uq, uq_U = get_uq(dsa, dsa_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, param)
-    
-        # cteq = root equilibrium wake layer shear coeficient: (ctau eq)^.5
-        cteq1, cteq1_U1 = get_cteq(U1, param)
-        cteq2, cteq2_U2 = get_cteq(U2, param)
-        cteq, cteq_U = upwind(upw, upw_U, cteq1, cteq1_U1, cteq2, cteq2_U2)
-
-        # root of shear coefficient (a state), upwinded
-        saa, saa_U = upwind(upw, upw_U, sa[0], np.r_[0,0,1,0], sa[1], np.r_[0,0,1,0])
-    
-        # lag coefficient
-        Klag = param.SlagK
-        beta = param.GB
-        Clag = Klag/beta*1./(1.+Us)
-        Clag_U = -Clag/(1.+Us)*Us_U
-    
-        # extra dissipation in wake
-        ald = 1.0;
-        if (param.wake): ald = param.Dlr
-    
-        # shear lag equation
-        Rlag = Clag*(cteq-ald*saa)*dx - 2*de*salog + 2*de*(uq*dx-uelog)*param.Cuq
-        Rlag_U = Clag_U*(cteq-ald*saa)*dx + Clag*(cteq_U-ald*saa_U)*dx \
-            - 2*de_U*salog - 2*de*salog_U \
-            + 2*de_U*(uq*dx-uelog)*param.Cuq + 2*de*(uq_U*dx-uelog_U)*param.Cuq
-        Rlag_x = Clag*(cteq-ald*saa)*dx_x + 2*de*uq*dx_x
-        
-    else:
-        # laminar, amplification factor equation
-    
-        if (param.simi):
-            # similarity station
-            Rlag = sa[0] + sa[1]  # no amplification
-            Rlag_U = np.array([0,0,1,0, 0,0,1,0])
-            Rlag_x = np.array([0,0])
-        else:
-            # amplification factor equation in Rlag
-
-            # amplification rate, averaged
-            damp1, damp1_U1 = get_damp(U1, param)
-            damp2, damp2_U2 = get_damp(U2, param)
-            damp, damp_U = upwind(0.5, 0, damp1, damp1_U1, damp2, damp2_U2)
-      
-            Rlag = sa[1] - sa[0] - damp*dx
-            Rlag_U = np.array([0,0,-1,0, 0,0,1,0]) - damp_U*dx
-            Rlag_x = -damp*dx_x
-  
-    # squared mach number, symmetrical average
-    Ms1, Ms1_U1 = get_Mach2(U1, param)
-    Ms2, Ms2_U2 = get_Mach2(U2, param)
-    Ms, Ms_U = upwind(0.5, 0, Ms1, Ms1_U1, Ms2, Ms2_U2)
-  
-    # skin friction * x/theta, symmetrical average
-    cfxt1, cfxt1_U1, cfxt1_x1 = get_cfxt(U1, x[0], param)
-    cfxt2, cfxt2_U2, cfxt2_x2 = get_cfxt(U2, x[1], param)
-    cfxtm, cfxtm_Um, cfxtm_xm = get_cfxt(Um, 0.5*(x[0]+x[1]), param)
-    cfxt = 0.25*cfxt1 + 0.5*cfxtm + 0.25*cfxt2
-    cfxt_U = 0.25*np.concatenate((cfxt1_U1+cfxtm_Um, cfxtm_Um+cfxt2_U2))
-    cfxt_x = 0.25*np.array([cfxt1_x1+cfxtm_xm, cfxtm_xm+cfxt2_x2])
-  
-    # momentum equation
-    Rmom = thlog + (2+H+Hw-Ms)*uelog - 0.5*xlog*cfxt
-    Rmom_U = thlog_U + (H_U+Hw_U-Ms_U)*uelog + (2+H+Hw-Ms)*uelog_U - 0.5*xlog*cfxt_U
-    Rmom_x = -0.5*xlog_x*cfxt - 0.5*xlog*cfxt_x
-
-    # dissipation function times x/theta: cDi = (2*cD/H*)*x/theta, upwinded
-    cDixt1, cDixt1_U1, cDixt1_x1 = get_cDixt(U1, x[0], param)
-    cDixt2, cDixt2_U2, cDixt2_x2 = get_cDixt(U2, x[1], param)
-    cDixt, cDixt_U = upwind(upw, upw_U, cDixt1, cDixt1_U1, cDixt2, cDixt2_U2)
-    cDixt_x = np.array([(1.-upw)*cDixt1_x1, upw*cDixt2_x2])
-  
-    # cf*x/theta, upwinded
-    cfxtu, cfxtu_U = upwind(upw, upw_U, cfxt1, cfxt1_U1, cfxt2, cfxt2_U2)
-    cfxtu_x = np.array([(1.-upw)*cfxt1_x1, upw*cfxt2_x2])
-  
-    # Hss = density shape parameter, averaged
-    [Hss1, Hss1_U1] = get_Hss(U1, param)
-    [Hss2, Hss2_U2] = get_Hss(U2, param)
-    [Hss, Hss_U] = upwind(0.5, 0, Hss1, Hss1_U1, Hss2, Hss2_U2)
-  
-    Rshape = Hslog + (2*Hss/Hs + 1-H-Hw)*uelog + xlog*(0.5*cfxtu - cDixt)
-    Rshape_U = Hslog_U + (2*Hss_U/Hs - 2*Hss/Hs**2*Hs_U -H_U - Hw_U)*uelog \
-        + (2*Hss/Hs + 1-H-Hw)*uelog_U + xlog*(0.5*cfxtu_U - cDixt_U)
-    Rshape_x = xlog_x*(0.5*cfxtu - cDixt) + xlog*(0.5*cfxtu_x - cDixt_x)
-  
-    # put everything together
-    R = np.array([Rmom, Rshape, Rlag])
-    R_U = np.vstack((Rmom_U, Rshape_U, Rlag_U))
-    R_x = np.vstack((Rmom_x, Rshape_x, Rlag_x))
-
-    return R, R_U, R_x
-
-
-
-# ============ GET FUNCTIONS ==============
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_upw(U1, U2, param):
-    # calculates a local upwind factor (0.5 = trap; 1 = BE) based on two states
-    # INPUT
-    #   U1,U2 : first/upwind and second/downwind states (4x1 each)
-    #   param : parameter structure
-    # OUTPUT
-    #   upw   : scalar upwind factor
-    #   upw_U : 1x8 linearization vector, [upw_U1, upw_U2]
-    # DETAILS
-    #   Used to ensure a stable viscous discretization
-    #   Decision to upwind is made based on the shape factor change
-  
-    Hk1, Hk1_U1 = get_Hk(U1, param)
-    Hk2, Hk2_U2 = get_Hk(U2, param)
-    Z = np.zeros(Hk1_U1.shape)
-    Hut = 1.  # triggering constant for upwinding
-    C = 1. if (param.wake) else 5.
-    Huc = C*Hut/Hk2**2; # only depends on U2
-    Huc_U = np.concatenate((Z, -2*Huc/Hk2*Hk2_U2))
-    aa = (Hk2-1.)/(Hk1-1.); sga = np.sign(aa)
-    la = np.log(sga*aa)
-    la_U = np.concatenate((-1./(Hk1-1.)*Hk1_U1, 1./(Hk2-1.)*Hk2_U2))
-    Hls = la**2; Hls_U = 2*la*la_U
-    if (Hls > 15): Hls, Hls_U = 15, Hls_U*0.
-    upw = 1. - 0.5*np.exp(-Hls*Huc)
-    upw_U = -0.5*np.exp(-Hls*Huc)*(-Hls_U*Huc-Hls*Huc_U)
-
-    return upw, upw_U
-  
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def upwind(upw, upw_U, f1, f1_U1, f2, f2_U2):
-    f = (1-upw)*f1 + upw*f2
-    f_U = (-upw_U)*f1 + upw_U*f2 + np.concatenate(((1-upw)*f1_U1, upw*f2_U2))
-    return f, f_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_uq_jit(ds, ds_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, param):
-    beta, A, C = param.GB, param.GA, param.GC
-    if (param.wake): A, C = A*param.Dlr, 0.
-    Hk_val = Hk
-    Hk_U_val = Hk_U
-    if (param.wake) and (Hk < 1.00005): 
-        Hk_val, Hk_U_val = 1.00005, Hk_U*0.
-    if (not param.wake) and (Hk < 1.05): 
-        Hk_val, Hk_U_val = 1.05, Hk_U*0.
-    Hkc = Hk_val - 1. - C/Ret
-    Hkc_U = Hk_U_val + C/Ret**2*Ret_U
-    if (Hkc < .01): Hkc, Hkc_U = .01, Hkc_U*0.
-    ut = 0.5*cf - (Hkc/(A*Hk_val))**2
-    ut_U = 0.5*cf_U - 2*(Hkc/(A*Hk_val))*(Hkc_U/(A*Hk_val) - Hkc/(A*Hk_val**2)*Hk_U_val)
-    uq = ut/(beta*ds)
-    uq_U = ut_U/(beta*ds) - uq/ds * ds_U
-    return uq, uq_U
-
-def get_uq(ds, ds_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, param):
-    return get_uq_jit(ds, ds_U, cf, cf_U, Hk, Hk_U, Ret, Ret_U, make_bl_param(param))
-
-
-@njit(cache=True, fastmath=True)
-def get_cttr(U, param):
-    # Create a local BL_Param with wake=False to avoid mutation errors
-    p_loc = BL_Param(False, param.turb, param.simi, param.Minf, param.Vinf, param.muinf, param.mu0, param.rho0, param.H0, param.Tsrat, param.gam, param.KTb, param.KTl, param.cps, param.SlagK, param.Dlr, param.Cuq, param.ncrit, param.CtauC, param.CtauE, param.GA, param.GB, param.GC)
-    cteq, cteq_U = get_cteq(U, p_loc)
-    Hk, Hk_U = get_Hk(U, p_loc)
-    Hk_loc, Hk_U_loc = Hk, Hk_U
-    if (Hk < 1.05): Hk_loc, Hk_U_loc = 1.05, Hk_U*0.0
-    C, E = p_loc.CtauC, p_loc.CtauE
-    c = C*np.exp(-E/(Hk_loc-1.0)); c_U = c*E/(Hk_loc-1.0)**2*Hk_U_loc
-    cttr = c*cteq; cttr_U = c_U*cteq + c*cteq_U
-    return cttr, cttr_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cteq(U, param):
-    CC, C = 0.5/(param.GA**2*param.GB), param.GC
-    Hk, Hk_U = get_Hk(U, param)
-    Hs, Hs_U = get_Hs(U, param)
-    H, H_U = get_H(U)
-    Ret, Ret_U = get_Ret(U, param)
-    Us, Us_U = get_Us(U, param)
-    if (param.wake):
-        if (Hk < 1.00005): Hk, Hk_U = 1.00005, Hk_U*0.
-        Hkc = Hk - 1.; Hkc_U = Hk_U
-    else:
-        Hk_loc, Hk_U_loc = Hk, Hk_U
-        if (Hk < 1.05): Hk_loc, Hk_U_loc = 1.05, Hk_U*0.
-        Hkc = Hk_loc - 1. - C/Ret
-        Hkc_U = Hk_U_loc + C/Ret**2*Ret_U
-        if (Hkc < 0.01): Hkc, Hkc_U = 0.01, Hkc_U*0.
-
-    num = CC*Hs*(Hk-1)*Hkc**2
-    num_U = CC*(Hs_U*(Hk-1)*Hkc**2 + Hs*Hk_U*Hkc**2 + Hs*(Hk-1)*2*Hkc*Hkc_U)
-    den = (1-Us)*H*Hk**2
-    den_U = (-Us_U)*H*Hk**2 + (1-Us)*H_U*Hk**2 + (1-Us)*H*2*Hk*Hk_U
-    cteq = np.sqrt(num/den)
-    cteq_U = 0.5/cteq*(num_U/den - num/den**2*den_U)
-    return cteq, cteq_U
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Hs(U, param):
-    Hk, Hk_U = get_Hk(U, param)
-    Hk_loc, Hk_U_loc = Hk, Hk_U
-    if (param.wake) and (Hk < 1.00005): Hk_loc, Hk_U_loc = 1.00005, Hk_U*0.0
-    if (not param.wake) and (Hk < 1.05): Hk_loc, Hk_U_loc = 1.05, Hk_U*0.0
-  
-    Hs = 0.0
-    Hs_U = np.zeros(4, dtype=np.float64)
-
-    if (param.turb): # turbulent
-        Hsmin, dHsinf = 1.5, 0.015
-        Ret, Ret_U = get_Ret(U, param)
-        Ho = 4.0; Ho_U = np.zeros(4, dtype=np.float64)
-        if (Ret > 400.0): Ho, Ho_U = 3.0 + 400.0/Ret, (-400.0/Ret**2*Ret_U).astype(np.float64)
-        Reb, Reb_U = Ret, Ret_U
-        if (Ret < 200.0): Reb, Reb_U = 200.0, Reb_U*0.0
-        if (Hk_loc < Ho):  # attached branch
-            Hr = (Ho-Hk_loc)/(Ho-1.0)
-            Hr_U = (Ho_U - Hk_U_loc)/(Ho-1.0) - (Ho-Hk_loc)/(Ho-1.0)**2*Ho_U
-            aa = (2.0-Hsmin-4.0/Reb)*Hr**2
-            aa_U = (4.0/Reb**2*Reb_U)*Hr**2 + (2.0-Hsmin-4.0/Reb)*2.0*Hr*Hr_U
-            Hs = Hsmin + 4.0/Reb + aa * 1.5/(Hk_loc+0.5)
-            Hs_U = -4.0/Reb**2*Reb_U + aa_U*1.5/(Hk_loc+0.5) - aa*1.5/(Hk_loc+0.5)**2*Hk_U_loc
-        else:  # separated branch
-            lrb = np.log(Reb); lrb_U = 1.0/Reb*Reb_U
-            aa = Hk_loc - Ho + 4.0/lrb
-            aa_U = Hk_U_loc - Ho_U - 4.0/lrb**2*lrb_U
-            bb = 0.007*lrb/aa**2 + dHsinf/Hk_loc
-            bb_U = 0.007*(lrb_U/aa**2 - 2.0*lrb/aa**3*aa_U) - dHsinf/Hk_loc**2*Hk_U_loc
-            Hs = Hsmin + 4.0/Reb + (Hk_loc-Ho)**2*bb
-            Hs_U = -4.0/Reb**2*Reb_U + 2.0*(Hk_loc-Ho)*(Hk_U_loc-Ho_U)*bb + (Hk_loc-Ho)**2*bb_U
-        # slight Mach number correction
-        M2, M2_U = get_Mach2(U, param) 
-        den = 1.0 + 0.014*M2; den_M2 = 0.014
-        Hs = (Hs + 0.028*M2)/den
-        Hs_U = (Hs_U + 0.028*M2_U)/den - Hs/den*den_M2*M2_U
-    else: # laminar
-        a = Hk_loc - 4.35
-        if (Hk_loc < 4.35):
-            num = 0.0111*a**2 - 0.0278*a**3
-            Hs = num/(Hk_loc+1.0) + 1.528 - 0.0002*(a*Hk_loc)**2
-            Hs_Hk = (0.0111*2.0*a - 0.0278*3.0*a**2)/(Hk_loc+1.0) - num/(Hk_loc+1.0)**2 - 0.0002*2.0*a*Hk_loc*(Hk_loc+a)
-        else:
-            Hs = 0.015*a**2/Hk_loc + 1.528
-            Hs_Hk = 0.015*2.0*a/Hk_loc - 0.015*a**2/Hk_loc**2
-        Hs_U = Hs_Hk*Hk_U_loc
-
-    return Hs, Hs_U
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cp(u, param):
-    Vinf = param.Vinf
-    cp = 1.0 - (u/Vinf)**2; cp_u = -2.0*u/Vinf**2
-    if (param.Minf > 0.0):
-        l, b = param.KTl, param.KTb
-        den = b + 0.5*l*(1.0+b)*cp; den_cp = 0.5*l*(1.0+b)
-        cp /= den; cp_u *= (1.0 - cp*den_cp)/den
-    return cp, cp_u
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_uk(u, param):
-    if (param.Minf > 0.0):
-        l, Vinf = param.KTl, param.Vinf
-        den = 1.0 - l*(u/Vinf)**2; den_u = -2.0*l*u/Vinf**2
-        uk = u*(1.0-l)/den; uk_u = (1.0-l)/den - (uk/den)*den_u
-    else:
-        uk, uk_u = u, u*0.0 + 1.0
-    return uk, uk_u
-  
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Mach2(U, param):
-    # calculates squared Mach number
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   M2, M2_U : squared Mach number and its linearization w.r.t. U (1x4)
-    # DETAILS
-    #   Uses constant total enthalpy from param.H0
-    #   The speed of sound varies; depends on enthalpy, which depends on speed
-    #   The compressible edge speed must be used
-  
-    if (param.Minf > 0):
-        H0, g = param.H0, param.gam
-        uk, uk_u = get_uk(U[3], param)
-        c2 = (g-1)*(H0-0.5*uk**2); c2_uk = (g-1)*(-uk)  # squared speed of sound
-        M2 = uk**2/c2; M2_uk = 2*uk/c2 - M2/c2*c2_uk; M2_U = np.array([0,0,0,M2_uk*uk_u])
-    else:
-        M2 = 0.; M2_U = np.zeros(4)
-  
-    return M2, M2_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_H(U):
-    # calculates H = shape parameter = delta*/theta, from U
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   H, H_U : shape parameter and its linearization w.r.t. U (1x4)
-    # DETAILS
-    #   H is the ratio of the displacement thickness to the momentum thickness
-    #   In U, the ds entry should be (delta*-wgap) ... i.e wake gap taken out
-    #   When the real H is needed with wake gap, Hw is calculated and added
-  
-    H = U[1]/U[0]
-    H_U = np.array([-H/U[0], 1/U[0], 0, 0])
-  
-    return H, H_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Hw(U, wgap):
-    # calculates Hw = wake gap shape parameter = wgap/theta
-    # INPUT
-    #   U    : state vector [th; ds; sa; ue]
-    #   wgap : wake gap
-    # OUTPUT
-    #   Hw, Hw_U : wake gap shape parameter and its linearization w.r.t. U (1x4)
-    # DETAILS
-    #   Hw is the ratio of the wake gap to the momentum thickness
-    #   The wake gap is the TE gap extrapolated into the wake (dead air region)
-  
-    Hw = wgap/U[0] # wgap/th
-    Hw_U = np.array([-Hw/U[0],0,0,0])
-  
-    return Hw, Hw_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Hk(U, param):
-    # calculates Hk = kinematic shape parameter, from U
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   Hk, Hk_U : kinematic shape parameter and its linearization w.r.t. U (1x4)
-    # DETAILS
-    #   Hk is like H but with no density in the integrals defining th and ds
-    #   So it is exactly the same when density is constant (= freestream)
-    #   Here, it is computed from H with a correlation using the Mach number
-  
-    H, H_U = get_H(U)
-  
-    if (param.Minf > 0):
-        M2, M2_U = get_Mach2(U, param)  # squared edge Mach number
-        den = (1+0.113*M2); den_M2 = 0.113
-        Hk = (H-0.29*M2)/den
-        Hk_U = (H_U-0.29*M2_U)/den - Hk/den*den_M2*M2_U
-    else:
-        Hk, Hk_U = H, H_U
-
-    return Hk, Hk_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Hss(U, param):
-    # calculates Hss = density shape parameter, from U
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   Hss, Hss_U : density shape parameter and its linearization w.r.t. U (1x4)
-    # DETAILS
-  
-    M2, M2_U = get_Mach2(U, param)  # squared edge Mach number
-    Hk, Hk_U = get_Hk(U, param) 
-    num = 0.064/(Hk-0.8) + 0.251; num_U = -.064/(Hk-0.8)**2*Hk_U
-    Hss = M2*num; Hss_U = M2_U*num + M2*num_U
-    
-    return Hss, Hss_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_de(U, param):
-    Hk, Hk_U = get_Hk(U, param)
-    aa = 3.15 + 1.72/(Hk-1); aa_U = -1.72/(Hk-1)**2*Hk_U
-    de = U[0]*aa + U[1]
-    de_U = np.array([aa,1.0,0.0,0.0]) + U[0]*aa_U
-    dmx = 12.0
-    if (de > dmx*U[0]): de, de_U = dmx*U[0], np.array([dmx,0.0,0.0,0.0])
-    return de, de_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_rho(U, param):
-    # calculates the density (useful if compressible)
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   rho, rho_U : density and linearization
-    # DETAILS
-    #   If compressible, rho is calculated from stag rho + isentropic relations
-  
-    if (param.Minf > 0):
-        M2, M2_U = get_Mach2(U, param) # squared edge Mach number
-        uk, uk_u = get_uk(U[3], param) # corrected speed
-        H0, gmi = param.H0, param.gam-1
-        den = 1+0.5*gmi*M2; den_M2 = 0.5*gmi
-        rho = param.rho0/den**(1/gmi); rho_U = (-1/gmi)*rho/den*den_M2*M2_U
-    else:
-        rho = param.rho0 
-        rho_U = np.zeros(4)
-  
-    return rho, rho_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Ret(U, param):
-    # calculates theta Reynolds number, Re_theta, from U
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   Ret, Ret_U : Reynolds number based on the momentum thickness, linearization
-    # DETAILS
-    #   Re_theta = rho*ue*theta/mu
-    #   If compressible, rho is calculated from stag rho + isentropic relations
-    #   ue is the edge speed and must be comressibility corrected
-    #   mu is the dynamic viscosity, from Sutherland's law if compressible
-  
-    if (param.Minf > 0):
-        M2, M2_U = get_Mach2(U, param) # squared edge Mach number
-        uk, uk_u = get_uk(U[3], param) # corrected speed
-        H0, gmi, Ts = param.H0, param.gam-1, param.Tsrat
-        Tr = 1-0.5*uk**2/H0; Tr_uk = -uk/H0  # edge/stagnation temperature ratio
-        f = Tr**1.5*(1+Ts)/(Tr+Ts); f_Tr = 1.5*f/Tr-f/(Tr+Ts) # Sutherland's ratio
-        mu = param.mu0*f; mu_uk = param.mu0*f_Tr*Tr_uk # local dynamic viscosity
-        den = 1+0.5*gmi*M2; den_M2 = 0.5*gmi
-        rho = param.rho0/den**(1/gmi); rho_U = (-1/gmi)*rho/den*den_M2*M2_U # density
-        Ret = rho*uk*U[0]/mu
-        Ret_U = rho_U*uk*U[0]/mu + (rho*U[0]/mu-Ret/mu*mu_uk)*np.array([0,0,0,uk_u]) + rho*uk/mu*np.array([1,0,0,0])
-    else:
-        Ret = param.rho0*U[0]*U[3]/param.mu0
-        Ret_U = np.array([U[3], 0, 0, U[0]])/param.mu0
-  
-    return Ret, Ret_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cf(U, param):
-    # calculates cf = skin friction coefficient, from U
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   cf, cf_U : skin friction coefficient and its linearization w.r.t. U (1x4)
-    # DETAILS
-    #   cf is the local skin friction coefficient = tau/(0.5*rho*ue^2)
-    #   Correlations are used based on Hk and Re_theta
-
-    if (param.wake): return 0, np.zeros(4) # zero cf in wake
-    Hk, Hk_U = get_Hk(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-  
-    # TODO: limit Hk
-
-    if (param.turb): # turbulent cf
-        M2, M2_U = get_Mach2(U, param)  # squared edge Mach number
-        Fc = np.sqrt(1+0.5*(param.gam-1)*M2)
-        Fc_U = 0.5/Fc*0.5*(param.gam-1)*M2_U
-        aa = -1.33*Hk; aa_U = -1.33*Hk_U
-        #if (aa < -20), aa = -20; aa_U = aa_U*0; warning('aa in cfturb'); end
-        # smooth limiting of aa
-        if (aa < -17): 
-            aa = -20+3*np.exp((aa+17)/3)
-            aa_U = (aa+20)/3*aa_U  # TODO: ping me  
-        bb = np.log(Ret/Fc); bb_U = Ret_U/Ret - Fc_U/Fc
-        if (bb < 3): bb, bb_U = 3, bb_U*0
-        bb /= np.log(10); bb_U /= np.log(10)
-        cc = -1.74 - 0.31*Hk; cc_U = -0.31*Hk_U
-        dd = np.tanh(4.0-Hk/0.875); dd_U = (1-dd**2)*(-Hk_U/0.875)
-        cf0 = 0.3*np.exp(aa)*bb**cc
-        cf0_U = cf0*aa_U + 0.3*np.exp(aa)*cc*bb**(cc-1)*bb_U + cf0*np.log(bb)*cc_U
-        cf = (cf0 + 1.1e-4*(dd-1))/Fc
-        cf_U = (cf0_U + 1.1e-4*dd_U)/Fc - cf/Fc*Fc_U
-    else:  # laminar cf
-        if (Hk < 5.5):
-            num = .0727*(5.5-Hk)**3/(Hk+1) - .07
-            num_Hk = .0727*(3*(5.5-Hk)**2/(Hk+1)*(-1) - (5.5-Hk)**3/(Hk+1)**2)
-        else:
-            num = .015*(1-1./(Hk-4.5))**2 - .07
-            num_Hk = .015*2*(1-1./(Hk-4.5))/(Hk-4.5)**2
-        cf = num/Ret
-        cf_U = num_Hk/Ret*Hk_U - num/Ret**2*Ret_U
-
-    return cf, cf_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cfxt_jit(U, x, param):
-    cf, cf_U = get_cf(U, param)
-    cfxt = cf*x/U[0]
-    cfxt_U = cf_U*x/U[0]; cfxt_U[0] = cfxt_U[0] - cfxt/U[0]
-    cfxt_x = cf/U[0]
-    return cfxt, cfxt_U, cfxt_x
-
-def get_cfxt(U, x, param):
-    return get_cfxt_jit(U, x, make_bl_param(param))
-
-
-#-------------------------------------------------------------------------------
-def get_cfutstag(Uin, param):
-    # calculates cf*ue*theta, used in stagnation station calculations
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   F, F_U : value and linearization of cf*ue*theta
-    # DETAILS
-    #   Only for stagnation and laminar
-
-    U = Uin.copy()
-    U[3] = 0
-    Hk, Hk_U = get_Hk(U, param)
-
-    if (Hk < 5.5):
-        num = .0727*(5.5-Hk)**3/(Hk+1) - .07
-        num_Hk = .0727*(3*(5.5-Hk)**2/(Hk+1)*(-1) - (5.5-Hk)**3/(Hk+1)**2)
-    else:
-        num = .015*(1-1./(Hk-4.5))**2 - .07
-        num_Hk = .015*2*(1-1./(Hk-4.5))/(Hk-4.5)**2
-    nu = param.mu0/param.rho0
-    F = nu*num
-    F_U = nu*num_Hk*Hk_U
-
-    return F, F_U
-
-
-#-------------------------------------------------------------------------------
-def get_cdutstag(Uin, param):
-    # calculates cDi*ue*theta, used in stagnation station calculations
-    # INPUT
-    #   U     : state vector [th; ds; sa; ue]
-    #   param : parameter structure
-    # OUTPUT
-    #   D, D_U : value and linearization of cDi*ue*theta
-    # DETAILS
-    #   Only for stagnation and laminar
-
-    U = Uin.copy()
-    U[3] = 0.
-    Hk, Hk_U = get_Hk(U, param)
-  
-    if (Hk<4):
-        num = .00205*(4-Hk)**5.5 + .207
-        num_Hk = .00205*5.5*(4-Hk)**4.5*(-1)
-    else:
-        Hk1 = Hk-4;
-        num = -.0016*Hk1**2/(1+.02*Hk1**2) + .207
-        num_Hk = -.0016*(2*Hk1/(1+.02*Hk1**2) - Hk1**2/(1+.02*Hk1**2)**2*.02*2*Hk1)
-  
-    nu = param.mu0/param.rho0
-    D = nu*num
-    D_U = nu*num_Hk*Hk_U
-
-    return D, D_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cDixt_jit(U, x, param):
-    cDi, cDi_U = get_cDi(U, param)
-    cDixt = cDi*x/U[0] 
-    cDixt_U = cDi_U*x/U[0]; cDixt_U[0] = cDixt_U[0] - cDixt/U[0]
-    cDixt_x = cDi/U[0]
-    return cDixt, cDixt_U, cDixt_x
-
-def get_cDixt(U, x, param):
-    return get_cDixt_jit(U, x, make_bl_param(param))
- 
-
-@njit(cache=True, fastmath=True)
-def get_cDi(U, param):
-    if (param.turb):  
-        cDi, cDi_U = 0.0, np.zeros(4)
-        if (not param.wake):
-            cDi0, cDi0_U = get_cDi_turbwall(U, param)
-            cDi = cDi + cDi0; cDi_U = cDi_U + cDi0_U
-            cDil, cDil_U = get_cDi_lam(U, param) 
-        else:
-            cDil, cDil_U = get_cDi_lamwake(U, param) 
-            cDil, cDil_U = get_cDi_lamwake(U, param) 
-        cDi0, cDi0_U = get_cDi_outer(U, param)
-        cDi = cDi + cDi0; cDi_U = cDi_U + cDi0_U
-        cDi0, cDi0_U = get_cDi_lamstress(U, param)
-        cDi = cDi + cDi0; cDi_U = cDi_U + cDi0_U
-        if (cDil > cDi): cDi, cDi_U = cDil, cDil_U
-        if (param.wake): cDi, cDi_U = 2*cDi, 2*cDi_U
-    else:
-        cDi, cDi_U = get_cDi_lam(U, param)
-    return cDi, cDi_U
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cDi_turbwall(U, param):
-    if (param.wake): return 0.0, np.zeros(4)
-    cf, cf_U = get_cf(U, param)
-    Hk, Hk_U = get_Hk(U, param)
-    Hs, Hs_U = get_Hs(U, param)
-    Us, Us_U = get_Us(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-    lr = np.log(Ret); lr_U = Ret_U/Ret
-    Hmin = 1 + 2.1/lr; Hmin_U = -2.1/lr**2*lr_U
-    aa = np.tanh((Hk-1)/(Hmin-1)); fac = 0.5 + 0.5*aa
-    fac_U = 0.5*(1-aa**2)*(Hk_U/(Hmin-1)-(Hk-1)/(Hmin-1)**2*Hmin_U)
-    cDi = 0.5*cf*Us*(2.0/Hs)*fac
-    cDi_U = cf_U*Us/Hs*fac + cf*Us_U/Hs*fac - cDi/Hs*Hs_U + cf*Us/Hs*fac_U
-    return cDi, cDi_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cDi_lam(U, param):
-    Hk, Hk_U = get_Hk(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-    if (Hk<4):
-        num = .00205*(4-Hk)**5.5 + .207
-        num_Hk = .00205*5.5*(4-Hk)**4.5*(-1)
-    else:
-        Hk1 = Hk-4
-        num = -.0016*Hk1**2/(1+.02*Hk1**2) + .207
-        num_Hk = -.0016*(2*Hk1/(1+.02*Hk1**2) - Hk1**2/(1+.02*Hk1**2)**2*.02*2*Hk1)
-    cDi = num/Ret
-    cDi_U = num_Hk/Ret*Hk_U - num/Ret**2*Ret_U
-    return cDi, cDi_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cDi_lamwake(U, paramin):
-    param = BL_Param(paramin.wake, False, paramin.simi, paramin.Minf, paramin.Vinf, paramin.muinf, paramin.mu0, paramin.rho0, paramin.H0, paramin.Tsrat, paramin.gam, paramin.KTb, paramin.KTl, paramin.cps, paramin.SlagK, paramin.Dlr, paramin.Cuq, paramin.ncrit, paramin.CtauC, paramin.CtauE, paramin.GA, paramin.GB, paramin.GC)
-    Hk, Hk_U = get_Hk(U, param)
-    Hs, Hs_U = get_Hs(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-    HsRet = Hs*Ret
-    HsRet_U = Hs_U*Ret + Hs*Ret_U
-    num = 2*1.1*(1-1./Hk)**2*(1./Hk)
-    num_Hk = 2*1.1*(2*(1-1./Hk)*(1./Hk**2)*(1./Hk)+(1-1./Hk)**2*(-1./Hk**2))
-    cDi = num/HsRet
-    cDi_U = num_Hk*Hk_U/HsRet - num/HsRet**2*HsRet_U
-    return cDi, cDi_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_cDi_outer(U, param):
-    if (not param.turb): return 0.0, np.zeros(4)
-    Hs, Hs_U = get_Hs(U, param)
-    Us, Us_U = get_Us(U, param)
-    ct = U[2]**2; ct_U = np.array([0.0, 0.0, 2*U[2], 0.0])
-    cDi = ct*(0.995-Us)*2/Hs
-    cDi_U = ct_U*(0.995-Us)*2/Hs + ct*(-Us_U)*2/Hs - ct*(0.995-Us)*2/Hs**2*Hs_U
-    return cDi, cDi_U
-
-
-@njit(cache=True, fastmath=True)
-def get_cDi_lamstress(U, param):
-    Hs, Hs_U = get_Hs(U, param)
-    Us, Us_U = get_Us(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-    HsRet = Hs*Ret
-    HsRet_U = Hs_U*Ret + Hs*Ret_U
-    num = 0.15*(0.995-Us)**2*2.0
-    num_Us = 0.15*2.0*(0.995-Us)*(-1.0)*2.0
-    cDi = num/HsRet
-    cDi_U = num_Us*Us_U/HsRet - num/HsRet**2*HsRet_U
-    return cDi, cDi_U
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_Us(U, param):
-    Hs, Hs_U = get_Hs(U, param)
-    Hk, Hk_U = get_Hk(U, param)
-    H, H_U = get_H(U)
-  
-    Hk_loc, Hk_U_loc = Hk, Hk_U
-    if (param.wake) and (Hk < 1.00005): Hk_loc, Hk_U_loc = 1.00005, Hk_U*0.
-    if (not param.wake) and (Hk < 1.05): Hk_loc, Hk_U_loc = 1.05, Hk_U*0.
-  
-    beta = param.GB; bi = 1./beta
-    Us = 0.5*Hs*(1-bi*(Hk_loc-1)/H)
-    Us_U = 0.5*Hs_U*(1-bi*(Hk_loc-1)/H) + 0.5*Hs*(-bi*(Hk_U_loc)/H +bi*(Hk_loc-1)/H**2*H_U)
-    if ((not param.wake) and (Us>0.95   )): Us, Us_U = 0.98, Us_U*0
-    if ((not param.wake) and (Us>0.99995)): Us, Us_U = 0.99995, Us_U*0
-    return Us, Us_U
-
-
-
-#-------------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def get_damp(U, param):
-    Hk, Hk_U = get_Hk(U, param)
-    Ret, Ret_U = get_Ret(U, param)
-    th = U[0]
-    
-    Hk_loc = Hk
-    Hk_U_loc = Hk_U
-    if (Hk < 1.05): Hk_loc, Hk_U_loc = 1.05, Hk_U*0.0
-  
-    Hmi = 1.0/(Hk_loc-1.0); Hmi_U = -Hmi**2*Hk_U_loc
-    aa = 2.492*Hmi**0.43; aa_U = 0.43*aa/Hmi*Hmi_U
-    bb = np.tanh(14.0*Hmi-9.24); bb_U = (1.0-bb**2)*14.0*Hmi_U
-    lrc = aa + 0.7*(bb+1.0); lrc_U = aa_U + 0.7*bb_U
-    lten = np.log(10.0); lr = np.log(Ret)/lten; lr_U = (1.0/Ret)*Ret_U/lten
-    dl = 0.1  
-    damp = 0.0; damp_U = np.zeros(4, dtype=np.float64)  
-    if (lr >= lrc-dl):
-        rn = (lr-(lrc-dl))/(2.0*dl); rn_U = (lr_U - lrc_U)/(2.0*dl)
-        if (rn >= 1.0):
-            rf = 1.0; rf_U = np.zeros(4, dtype=np.float64)
-        else:
-            rf = 3.0*rn**2-2.0*rn**3; rf_U = (6.0*rn-6.0*rn**2)*rn_U
-        ar = 3.87*Hmi-2.52; ar_U = 3.87*Hmi_U
-        ex = np.exp(-ar**2); ex_U = ex*(-2.0*ar*ar_U)
-        da = 0.028*(Hk_loc-1.0)-0.0345*ex; da_U = 0.028*Hk_U_loc-0.0345*ex_U
-        af = -0.05+2.7*Hmi-5.5*Hmi**2+3.0*Hmi**3+0.1*np.exp(-20.0*Hmi)
-        af_U = (2.7-11.0*Hmi+9.0*Hmi**2-2.0*np.exp(-20.0*Hmi))*Hmi_U # Verified coefficient
-        damp = rf*af*da/th
-        damp_U = (rf_U*af*da + rf*af_U*da + rf*af*da_U)/th - damp/th*np.array([1.0,0.0,0.0,0.0], dtype=np.float64)
-    
-    ncrit = param.ncrit
-    Cea = 5.0; nx = Cea*(U[2]-ncrit); nx_U = Cea*np.array([0.0,0.0,1.0,0.0], dtype=np.float64)
-    eex = 1.0 + np.tanh(nx); eex_U = (1.0-np.tanh(nx)**2)*nx_U
-    ed = eex*0.001/th
-    ed_U = eex_U*0.001/th - ed/th*np.array([1.0,0.0,0.0,0.0], dtype=np.float64)
-    damp = damp + ed
-    damp_U = damp_U + ed_U
-    return damp, damp_U
-
-
-#-------------------------------------------------------------------------------
-def check_ping(ep, v, v_u, sname):
-# checks convergence of 3 values/derivatives
-# INPUT
-#   v     : list of three function evaluations at 0,+ep,+2*ep
-#   v_u   : list of three derivative evaluations at 0,+ep,+2*ep
-#   sname : descriptive name of where values came from for printing
-# OUTPUT
-#   E     : error values for two finite-difference comparisons
-#   rate  : convergence rate, also printed
-  
-    E = np.zeros(2)
-    for i in range(2): E[i] = norm2((v[1+i]-v[0])/(ep*(i+1.)) - 0.5*(v_u[0] + v_u[1+i]))
-    rate = np.log2(E[1]/E[0])
-    print('%s ping error convergence rate = %.4f'%(sname, rate))
-    return E, rate
-
-  
-#-------------------------------------------------------------------------------
-def ping_test(M):
-# checks derivatives of various functions through finite-difference pinging
-# INPUT
-#   M : nfoil class
-# OUTPUT
-#   printouts of rates (2 = second order expected).
-  
-    M.oper.alpha = 3 # angle, in degrees
-    M.oper.Ma = 0.4 # Mach number
-    M.oper.viscous = True  # tests are viscous
-    np.random.seed(17) # for consistent pseudo random numbers
-    M.param.verb = 2  # to minimize prints to screen
-  
-    # freestream Reynolds numbers
-    Rev = np.r_[2e3, 1e5]
-  
-    # laminar/turbulent test states: th, ds, sa, ue
-    Uv = [np.r_[0.01, 0.02, 8.4, 0.9], np.r_[0.023, 0.05, .031, 1.1]]
-  
-    # functions to test
-    fv = [get_Hk, get_Ret, get_cf, get_cDi, get_Hs, get_Us, \
-          get_cDi_turbwall, get_cDi_lam, get_cDi_lamwake, get_cDi_outer, \
-          get_cDi_lamstress, get_cteq, get_cttr, get_de, get_damp, \
-          get_Mach2, get_Hss, residual_station]
-  
-    # ping tests
-    sturb = ['lam', 'turb', 'wake']
-    for iRe in range(len(Rev)):  # loop over Reynolds numbers
-        M.oper.Re = Rev[iRe]
-        init_thermo(M)
-        param = build_param(M, 1)
-        for it in range(3):  # loop over lam, turb, wake
-            param.turb, param.wake = (it>0), (it==2)
-            for ih in range(len(fv)): # loop over functions
-                U, srates, smark, serr, f = Uv[min(it,1)], '', '', '', fv[ih]
-                if (f==residual_station): U = np.concatenate((U,U*np.r_[1.1,.8,.9,1.2]))
-                for k in range(len(U)): # test all state component derivatives
-                    ep, E = 1e-2*U[k], np.zeros(2)
-                    if (f==residual_station):
-                        xi, Aux, dx = np.r_[0.7,0.8], np.r_[.002, .0018], np.r_[-.2,.3]
-                        v0, v_U0, v_x0 = f(param,xi,np.stack((U[0:4],U[4:8]),axis=-1),Aux)
-                        for iep in range(2): # test with two epsilons
-                            U[k] += ep; xi += ep*dx
-                            v1, v_U1, v_x1 = f(param,xi,np.stack((U[0:4],U[4:8]),axis=-1),Aux)
-                            U[k] -= ep; xi -= ep*dx
-                            E[iep] = norm2((v1-v0)/ep - 0.5*(v_U1[:,k] + v_U0[:,k] + np.dot(v_x0+v_x1, dx)))
-                            ep /= 2
-                    else:
-                        [v0, v_U0] = f(U, param)
-                        for iep in range(2): # test with two epsilons
-                            U[k] += ep; v1, v_U1 = f(U, param); U[k] -= ep
-                            E[iep] = abs((v1-v0)/ep - 0.5*(v_U1[k] + v_U0[k]))
-                            ep /= 2
-                    srate = ' N/A'; skip = False
-                    if (not skip) and (E[0]>5e-11) and (E[1]>5e-11):
-                        m = np.log2(E[0]/E[1]); srate = '%4.1f'%(m)
-                        if (m<1.5): smark = '<==='
-                    srates += ' ' + srate
-                    serr += ' %.2e->%.2e'%(E[0],E[1])
-                vprint(param, 0, '%-18s %-5s err=[%s]  rates=[%s] %s'%(f.__name__, sturb[it], serr, srates, smark))
-  
-    # transition residual ping
-    M.oper.Re = 2e6; init_thermo(M); param = build_param(M,1)
-    U, x, Aux = np.transpose(np.array([[0.01, 0.02, 8.95, 0.9], [0.013, 0.023, .028, 0.85]])), np.r_[0.7,0.8], np.r_[0,0]
-    dU, dx, ep, v, v_u = np.random.rand(4,2), np.random.rand(2), 1e-4, [], []
-    for ie in range(3):
-        R, R_U, R_x = residual_transition(M, param, x, U, Aux)
-        v.append(R); v_u.append(np.dot(R_U, np.reshape(dU,8,order='F')) + np.dot(R_x,dx))
-        U += ep*dU; x += ep*dx
-    check_ping(ep, v, v_u, 'transition residual');  
-
-    # stagnation residual ping
-    M.oper.Re = 1e6; M.oper.alpha = 1; init_thermo(M); param = build_param(M,1)
-    U, x, Aux = np.array([0.00004673616, 0.000104289, 0, 0.11977917547]), 4.590816441485401e-05, [0,0]
-    dU, dx, ep, v, v_u = np.random.rand(4), np.random.rand(1), 1e-6, [], []
-    for ie in range(3):
-        param.simi = True
-        R, R_U, R_x = residual_station(param, np.r_[x,x], np.stack((U,U),axis=-1), Aux)
-        param.simi = False
-        v.append(R); v_u.append(np.dot(R_U[:,range(0,4)] + R_U[:,range(4,8)], dU) + (R_x[:,0] + R_x[:,1])*dx[0])
-        U += ep*dU; x += ep*dx[0]
-    check_ping(ep, v, v_u, 'stagnation residual')
-    
-    # need a viscous solution for the next tests
-    solve_viscous(M)
-    # entire system ping
-    #M.param.niglob = 10
-    Nsys = M.glob.U.shape[1]
-    dU, dx, ep = np.random.rand(4,Nsys), 0.1*np.random.rand(Nsys), 1e-6
-    for ix in range(2): # ping with explicit and implicit (baked-in) R_x effects
-        if (ix==1): 
-            dx *= 0
-            stagpoint_move(M) # baked-in check
-        v, v_u = [], []
-        for ie in range(3):
-            build_glob_sys(M)
-            v.append(M.glob.R.copy()); v_u.append(M.glob.R_U @ np.reshape(dU,4*Nsys,order='F') + M.glob.R_x @ dx)
-            M.glob.U += ep*dU; M.isol.xi += ep*dx 
-            if (ix==1): stagpoint_move(M) # baked-in check: stagnation point moves
-        M.glob.U -= 3*ep*dU; M.isol.xi -= 3*ep*dx
-        check_ping(ep, v, v_u, 'global system, ix=%d'%(ix))
-
-    # wake system ping  
-    dU, ep, v, v_u = np.random.rand(M.glob.U.shape[0], M.glob.U.shape[1]), 1e-5, [], []
-    for ie in range(3):
-        R, R_U, J = wake_sys(M, param)
-        v.append(R); v_u.append(np.dot(R_U, np.reshape(dU[:,J],4*len(J),order='F')))
-        M.glob.U += ep*dU
-    M.glob.U -= 2*ep*dU
-    check_ping(ep, v, v_u, 'wake system')
-  
-    # stagnation state ping
-    M.oper.Re = 5e5; init_thermo(M); param = build_param(M,1)
-    U, x, = np.transpose(np.array([[5e-5, 1.1e-4, 0, .0348], [4.9e-5, 1.09e-4, 0, .07397]])), np.r_[5.18e-4, 1.1e-3]
-    dU, dx, ep, v, v_u = np.random.rand(4, 2), np.random.rand(2), 1e-6, [], []
-    for ie in range(3):
-        Ust, Ust_U, Ust_x, xst = stagnation_state(U, x)
-        v.append(Ust); v_u.append(np.dot(Ust_U, np.reshape(dU,8,order='F')) + np.dot(Ust_x,dx))
-        U += ep*dU; x += ep*dx
-    check_ping(ep, v, v_u, 'stagnation state')
-  
-    # force calculation ping
-    Nsys, N, v, v_u = M.glob.U.shape[1], M.foil.N, [], []
-    due = np.random.rand(N); dU = np.zeros((4,Nsys)); dU[3,0:N] = due; da = 10; ep = 1e-2
-    for ie in range(3):
-        calc_force(M)
-        v.append(np.array([M.post.cl])); v_u.append(np.array([np.dot(M.post.cl_ue, due) + M.post.cl_alpha*da]))
-        M.glob.U += ep*dU; M.oper.alpha += ep*da
-    M.glob.U -= 3*ep*dU; M.oper.alpha -= 3*ep*da
-    check_ping(ep, v, v_u, 'lift calculation');
+        L, Dr = _plate(n, cdmax)
+        att = -2*np.pi*np.sin(np.radians(d))*np.cos(np.radians(d))*cl180
+        L = w*att+(1-w)*L; Dr = Dr+w*cd180
+        # smooth transition from the last computed points to the plate
+        a1 = max(30., aj+10.); far = n >= a1
+        k = slice(max(0, len(a)-4), None)
+        for q, v in ((L, cl), (Dr, cd)):
+            f = PchipInterpolator(np.r_[a[k], n[far]], np.r_[v[k], q[far]]); q[~far] = f(n[~far])
+    Dr = np.maximum(Dr, min(cd.min(), cd180)); L[-1] = 0.
+    # centre of pressure: from its last computed value to that of a plate at a1, and to 3/4 of
+    # the chord when the reversed flow is attached
+    p = 0.5+0.175*(n-90)/90; p = w*0.75+(1-w)*p
+    a1 = max(30., aj+10.); t = np.clip((n-aj)/(a1-aj), 0, 1); t = t*t*(3-2*t)
+    return n, L, Dr, (1-t)*xcp[-1]+t*p
+
+
+def _stall(a, cl):
+    # index of the first maximum of cl at positive lift, and whether there is one
+    s = np.where(cl > 0.3*cl.max())[0]
+    for i in s:
+        if 0 < i < len(cl)-1 and cl[i] >= cl[i-1] and cl[i] > cl[i+1]: return i, True
+    return len(cl)-1, False
+
+
+def extend_polar(P, coords=None, cdmax=None, method='plate', margin=3., join=None, step=2., xref=0.25):
+    """Extends a polar to -180...180 degrees.
+
+    P       dictionary with alpha, cl, cd, cm and, optionally, conv, as returned by M.polar()
+    coords  airfoil coordinates, to estimate the maximum drag
+    cdmax   maximum drag: a number, or a pair for +90 and -90 degrees; replaces the estimate.
+            For a finite blade, Viterna's value is 1.11+0.018*AR
+    method  'plate' or 'viterna'
+    margin  degrees kept after positive and negative stall
+    join    (negative, positive) last angles to keep; replaces margin
+    step    spacing of the added points, degrees
+    xref    moment reference point, x/c
+    Returns alpha, cl, cd, cm, computed (False for added points), and stall, cdmax, join: pairs for
+    the negative and positive sides.
+    """
+    assert method in POLAR_METHODS, 'method must be one of %s' % (POLAR_METHODS,)
+    a, cl, cd, cm = (np.asarray(P[k], float) for k in ('alpha', 'cl', 'cd', 'cm'))
+    ok = np.isfinite(cl+cd+cm)
+    if 'conv' in P: ok &= np.asarray(P['conv']) == 1
+    o = np.where(ok)[0]; o = o[np.unique(a[o], return_index=True)[1]]
+    a, cl, cd, cm = a[o], cl[o], cd[o], cm[o]
+    if len(a) < 5 or a[0] > -2 or a[-1] < 6:
+        raise ValueError('The computed polar must include converged points from -2 to 6 degrees at least')
+    if cdmax is None:
+        if coords is None: raise ValueError('Give coords or cdmax')
+        cdmax = max_drag(coords)
+    cdp, cdn = (float(cdmax),)*2 if np.ndim(cdmax) == 0 else (float(q) for q in cdmax)
+    i, foundp = _stall(a, cl)
+    m, foundn = _stall(-a[::-1], -cl[::-1]) if cl[0] < 0 else (len(a)-1, False)
+    m = len(a)-1-m
+    lo, hi = join if join is not None else (a[m]-margin, a[i]+margin)
+    k = (a >= lo-1e-9) & (a <= hi+1e-9); ka, kl, kd, km = a[k], cl[k], cd[k], cm[k]
+    if len(ka) < 4 or ka[-1] <= 0 or ka[0] >= 0: raise ValueError('Too few computed points between the joins')
+    r = np.radians(ka); cn = kl*np.cos(r)+kd*np.sin(r)
+    xcp = np.clip(xref-km/np.where(abs(cn) < 0.05, np.nan, cn), 0., 0.6)
+    xcp = np.where(np.isnan(xcp), 0.25, xcp)
+    c180 = 2*kd.min()                 # twice the minimum, as measured by Critzos et al., NACA TN 3361
+    ap, lp, dp, xp = _side(ka, kl, kd, xcp, cdp, method, step, 0.9, c180)
+    an, ln, dn, xn = _side(-ka[::-1], -kl[::-1], kd[::-1], xcp[::-1], cdn, method, step, 0.9, c180)
+    # one value at +-180
+    d180 = 0.5*(dp[-1]+dn[-1]); dp[-1] = dn[-1] = d180
+    A = np.r_[-an[::-1], ka, ap]; L = np.r_[-ln[::-1], kl, lp]; Dr = np.r_[dn[::-1], kd, dp]
+    r = np.radians(ap); mp = -(lp*np.cos(r)+dp*np.sin(r))*(xp-xref)
+    r = np.radians(-an); mn = -(-ln*np.cos(r)+dn*np.sin(r))*(xn-xref)
+    mp[-1] = mn[-1] = 0.
+    return dict(alpha=A, cl=L+0., cd=Dr, cm=np.r_[mn[::-1], km, mp]+0.,
+                computed=np.r_[np.zeros(len(an), bool), np.ones(len(ka), bool), np.zeros(len(ap), bool)],
+                stall=(a[m] if foundn else np.nan, a[i] if foundp else np.nan),
+                join=(ka[0], ka[-1]), cdmax=(cdp, cdn), method=method)
+
+
+def write_aerodyn(filename, P, Re, name='airfoil'):
+    """Writes an extended polar as an AeroDyn (OpenFAST) airfoil file, without unsteady parameters."""
+    a = np.asarray(P['alpha'])
+    if abs(a[0]+180) > 1e-6 or abs(a[-1]-180) > 1e-6: raise ValueError('AeroDyn needs -180 to 180 degrees')
+    name = ' '.join(str(name).split())
+    with open(filename, 'w') as f:
+        f.write('! ------------ AirfoilInfo v1.01.x Input File ----------------------------------\n')
+        f.write('! %s, computed with NFoil; computed from %.2f to %.2f deg, the rest extrapolated (%s)\n'
+                % ((name,)+tuple(P['join'])+(P['method'],)))
+        f.write('! Moments about the reference point set in NFoil. No unsteady aerodynamics parameters\n')
+        f.write('! ------------------------------------------------------------------------------\n')
+        for v, k, t in (('DEFAULT', 'InterpOrd', 'Interpolation order {1=linear; 3=cubic spline} [default=3]'),
+                        (1, 'NonDimArea', 'The non-dimensional area of the airfoil (area/chord^2)'),
+                        (0, 'NumCoords', 'Number of coordinates in the airfoil shape file'),
+                        ('unused', 'BL_file', 'File with the boundary layer characteristics'),
+                        (1, 'NumTabs', 'Number of airfoil tables in this file')):
+            f.write('%-20s%-12s! %s\n' % (v, k, t))
+        f.write('! ------------------------------------------------------------------------------\n! data for table 1\n')
+        f.write('! ------------------------------------------------------------------------------\n')
+        for v, k, t in (('%.6f' % (Re/1e6), 'Re', 'Reynolds number in millions'), (0, 'Ctrl', 'Control setting'),
+                        ('False', 'InclUAdata', 'Is unsteady aerodynamics data included in this table?'),
+                        (len(a), 'NumAlf', 'Number of data lines in the following table')):
+            f.write('%-20s%-12s! %s\n' % (v, k, t))
+        f.write('!    Alpha      Cl      Cd        Cm\n!    (deg)      (-)     (-)       (-)\n')
+        for q in zip(a, P['cl'], P['cd'], P['cm']): f.write('%14.6f %14.6f %14.6f %14.6f\n' % q)
 
 
 #-------------------------------------------------------------------------------
