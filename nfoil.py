@@ -26,6 +26,7 @@
 #-------------------------------------------------------------------------------
 
 import copy
+import os
 from math import atan2, exp, log, pi, sqrt, tanh
 from types import SimpleNamespace
 
@@ -38,6 +39,19 @@ from scipy.optimize import fsolve
 import matplotlib.pyplot as plt
 from matplotlib import gridspec
 from numba import njit
+
+__version__ = '2.0.0'
+
+# Written at the top of every text file that NFoil exports
+CREDIT = ('Extracted with NFoil %s, by Cayetano Martínez-Muriel' % __version__,
+          'If you use these data, please cite:',
+          'Martínez-Muriel, C. NFoil (2026), GitHub repository, https://github.com/cayetanomarmur/NFoil')
+
+
+def credit(mark='#'):
+    """Authorship and citation of NFoil, as comment lines for a text file."""
+    return ''.join('%s %s\n' % (mark, l) for l in CREDIT)
+
 
 # The systems solved here are small: BLAS threads only slow them down
 try:
@@ -3236,6 +3250,21 @@ def store_transition(M, S):
         vprint(M.param,1, '  transition on %s side at x=%.5f'%(('lower','upper')[si], M.vsol.Xt[si,1]))
 
 #-------------------------------------------------------------------------------
+def describe(M):
+    # operating conditions and boundary-layer options, as text
+    p, o = M.param, M.oper
+    t = 'Ma = %g, %d panels' % (o.Ma, M.foil.N-1)
+    if not o.viscous: return 'inviscid, '+t
+    d, u = Param(), Param(); u.upgrade()
+    same = lambda q: all(getattr(p, k) == getattr(q, k) for k in ('GA', 'GB', 'klag', 'dragcorr', 'xctwake', 'SlagK', 'lwgap'))
+    model = 'default' if same(d) else 'upgraded' if same(u) else 'user-defined'
+    if p.xftu >= 1 and p.xftl >= 1: tr = 'free'
+    elif p.xftu <= 0 and p.xftl <= 0: tr = 'none, fully turbulent'
+    else: tr = 'free, or fixed at x/c = %g (upper) and %g (lower)' % (p.xftu, p.xftl)
+    return 'Re = %g, %s, Ncrit = %g, transition: %s, boundary-layer model: %s%s' % (
+        o.Re, t, p.ncrit, tr, model, ' with the closures of XFOIL' if p.blmodel == 'xfoil' else '')
+
+
 def solve_polar(M, alphas, callback=None):
     # solves a sequence of angles of attack, starting from the one nearest zero lift
     # and working outwards; each point starts from the previous converged one
@@ -3244,7 +3273,8 @@ def solve_polar(M, alphas, callback=None):
     #   callback : if given, called as callback(M, i) after point i, converged or not;
     #              if it returns True, the remaining points are skipped (conv False, values nan)
     # OUTPUT
-    #   dictionary of arrays: alpha, conv, cl, cd, cdf, cdp, cm, xtu, xtl, niter, retrip
+    #   dictionary of arrays: alpha, conv, cl, cd, cdf, cdp, cm, xtu, xtl, niter, retrip, and the
+    #   operating conditions and options used, as text: conditions
     alphas = np.atleast_1d(np.asarray(alphas, float))
     keys = ('conv','cl','cd','cdf','cdp','cm','xtu','xtl','niter','retrip')
     out = {k: np.full(len(alphas), np.nan) for k in keys}
@@ -3273,6 +3303,7 @@ def solve_polar(M, alphas, callback=None):
             if not M.glob.conv and good is not None: restore_state(M, good)
     out['conv'] = out['conv'] == 1
     out['alpha'] = alphas
+    out['conditions'] = describe(M)
     M.oper.initbl, M.oper.givencl = initbl, givencl
     return out
 
@@ -3406,34 +3437,58 @@ def extend_polar(P, coords=None, cdmax=None, method='plate', margin=3., join=Non
     return dict(alpha=A, cl=L+0., cd=Dr, cm=np.r_[mn[::-1], km, mp]+0.,
                 computed=np.r_[np.zeros(len(an), bool), np.ones(len(ka), bool), np.zeros(len(ap), bool)],
                 stall=(a[m] if foundn else np.nan, a[i] if foundp else np.nan),
-                join=(ka[0], ka[-1]), cdmax=(cdp, cdn), method=method)
+                join=(ka[0], ka[-1]), cdmax=(cdp, cdn), method=method, xref=xref,
+                coords=None if coords is None else np.array(coords, float), conditions=P.get('conditions'))
 
 
-def write_aerodyn(filename, P, Re, name='airfoil'):
-    """Writes an extended polar as an AeroDyn (OpenFAST) airfoil file, without unsteady parameters."""
+def write_aerodyn(filename, P, Re, name='airfoil', shape=True):
+    """Writes an extended polar as an AeroDyn (OpenFAST) airfoil file.
+
+    P is the result of extend_polar. If it was given the coordinates, and shape is True, they are
+    written in a second file, <filename>_coords.txt, which the first one includes: keep them together.
+    Unsteady parameters are not written: OpenFAST calculates them from the polar.
+    Returns the names of the files written.
+    """
     a = np.asarray(P['alpha'])
     if abs(a[0]+180) > 1e-6 or abs(a[-1]-180) > 1e-6: raise ValueError('AeroDyn needs -180 to 180 degrees')
-    name = ' '.join(str(name).split())
-    with open(filename, 'w') as f:
+    name = ' '.join(str(name).split()); filename = os.fspath(filename); files = [filename]
+    X, xref = P.get('coords') if shape else None, P.get('xref', 0.25)
+    rule = '! '+78*'-'+'\n'
+    ncoords = 0
+    if X is not None:
+        X = np.asarray(X, float)[:, ::-1]                      # upper side first, from the trailing edge
+        c = X[0].max()-X[0].min(); x = (X[0]-X[0].min())/c; z = X[1]/c
+        files.append(os.path.splitext(filename)[0]+'_coords.txt')
+        ncoords = '@"%s"' % os.path.basename(files[1])
+        with open(files[1], 'w', encoding='utf-8') as f:
+            f.write('%-20d%-12s! %s\n' % (len(x)+1, 'NumCoords', 'Number of coordinates, including the reference point'))
+            f.write(rule+credit('!')+rule)
+            f.write('! Reference point of the airfoil: x/c, y/c\n%14.8f %14.8f\n' % (xref, 0))
+            f.write('! %s: x/c, y/c, from the trailing edge along the upper side and back along the lower side\n' % name)
+            for q in zip(x, z): f.write('%14.8f %14.8f\n' % q)
+    with open(filename, 'w', encoding='utf-8') as f:
         f.write('! ------------ AirfoilInfo v1.01.x Input File ----------------------------------\n')
-        f.write('! %s, computed with NFoil; computed from %.2f to %.2f deg, the rest extrapolated (%s)\n'
-                % ((name,)+tuple(P['join'])+(P['method'],)))
-        f.write('! Moments about the reference point set in NFoil. No unsteady aerodynamics parameters\n')
-        f.write('! ------------------------------------------------------------------------------\n')
-        for v, k, t in (('DEFAULT', 'InterpOrd', 'Interpolation order {1=linear; 3=cubic spline} [default=3]'),
+        f.write(credit('!')+rule)
+        f.write('! %s\n' % name)
+        if P.get('conditions'): f.write('! Conditions: %s\n' % P['conditions'])
+        f.write('! Computed from %.2f to %.2f deg. The rest is an empirical extrapolation (%s)\n' % (tuple(P['join'])+(P['method'],)))
+        f.write('! Maximum drag used in it: %.3f at 90 deg and %.3f at -90 deg\n' % tuple(P['cdmax']))
+        f.write('! Moments about x/c = %g. Unsteady parameters not included: OpenFAST calculates them\n' % xref)
+        f.write(rule)
+        for v, k, t in (('DEFAULT', 'InterpOrd', 'Interpolation order {1=linear; 3=cubic spline; "default"}'),
                         (1, 'NonDimArea', 'The non-dimensional area of the airfoil (area/chord^2)'),
-                        (0, 'NumCoords', 'Number of coordinates in the airfoil shape file'),
+                        (ncoords, 'NumCoords', 'Number of coordinates in the airfoil shape file, or that file'),
                         ('unused', 'BL_file', 'File with the boundary layer characteristics'),
                         (1, 'NumTabs', 'Number of airfoil tables in this file')):
-            f.write('%-20s%-12s! %s\n' % (v, k, t))
-        f.write('! ------------------------------------------------------------------------------\n! data for table 1\n')
-        f.write('! ------------------------------------------------------------------------------\n')
+            f.write('%-26s %-11s ! %s\n' % (v, k, t))
+        f.write(rule+'! data for table 1\n'+rule)
         for v, k, t in (('%.6f' % (Re/1e6), 'Re', 'Reynolds number in millions'), (0, 'Ctrl', 'Control setting'),
                         ('False', 'InclUAdata', 'Is unsteady aerodynamics data included in this table?'),
                         (len(a), 'NumAlf', 'Number of data lines in the following table')):
-            f.write('%-20s%-12s! %s\n' % (v, k, t))
+            f.write('%-26s %-11s ! %s\n' % (v, k, t))
         f.write('!    Alpha      Cl      Cd        Cm\n!    (deg)      (-)     (-)       (-)\n')
         for q in zip(a, P['cl'], P['cd'], P['cm']): f.write('%14.6f %14.6f %14.6f %14.6f\n' % q)
+    return files
 
 
 #-------------------------------------------------------------------------------

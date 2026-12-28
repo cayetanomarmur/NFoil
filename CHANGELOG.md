@@ -17,7 +17,8 @@ New solver, models for wind-turbine airfoils, and a redesigned interface. **Resu
 - `M.polar(alphas)`: polar in one call. Each point starts from the previous one; failed points are retried and, if necessary, skipped. An optional `callback` follows the progress and can stop it.
 - `M.param.upgrade()`: model for sections 18 to 30 % thick, with RFOIL's equilibrium constants, a shear lag that depends on the shape factor, and a drag correction. Each part can be set separately (`GA`, `GB`, `klag`, `dragcorr`, `xctwake`, `lwgap`). The default model keeps its constants.
 - `M.param.blmodel = 'xfoil'`: closures of XFOIL 6.99, to compare the codes on equal terms.
-- `extend_polar` and `write_aerodyn`: extension of polars to ±180° (flat-plate or Viterna method), maximum drag estimated from the geometry, and AeroDyn files.
+- `extend_polar` and `write_aerodyn`: extension of polars to ±180° (flat-plate or Viterna method), maximum drag estimated from the geometry, and AeroDyn files with the shape of the airfoil and the conditions of the calculation.
+- Authorship and citation of NFoil at the top of every exported file.
 - `environment.yml`: conda environment.
 - `boundary_layer`, `velocity_profile` and `plot_profiles`: data of the boundary layer, and assumed turbulent velocity profiles drawn on the airfoil.
 - Fully turbulent flow: `xftu = xftl = 0`.

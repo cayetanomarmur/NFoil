@@ -41,7 +41,7 @@ import copy
 import os
 import sys
 
-from nfoil import nfoil, KLAG, extend_polar, write_aerodyn
+from nfoil import nfoil, KLAG, CREDIT, credit, extend_polar, write_aerodyn
 
 try:
     from taichi_fields import TaichiFlowField
@@ -827,8 +827,8 @@ class NFoilApp(ctk.CTk):
         filename = filedialog.asksaveasfilename(defaultextension=".dat", title="Save AeroDyn airfoil file",
                                                 initialfile=f"{p['name']}_Re{p['re']/1e6:g}M.dat".replace(' ', '_'))
         if filename:
-            write_aerodyn(filename, self.polar360, p['re'], p['name'])
-            self.print_status(f"Saved {os.path.basename(filename)}")
+            files = write_aerodyn(filename, self.polar360, p['re'], p['name'])
+            self.print_status("Saved " + " and ".join(os.path.basename(f) for f in files))
 
     def clear_polars(self):
         self.polars_list, self.sweep_results, self.references = [], {}, []
@@ -1222,7 +1222,8 @@ class NFoilApp(ctk.CTk):
         )
         
         if filename:
-            with open(filename, 'w') as f:
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(credit())
                 f.write(f"# {data['title']}\n")
                 f.write("# " + "\t".join(data['headers']) + "\n")
                 np.savetxt(f, data['data'], fmt="%.6e", delimiter="\t")
@@ -1244,7 +1245,8 @@ class NFoilApp(ctk.CTk):
         cols_u = list(fu.keys())
         arr_u = np.column_stack([fu[c] for c in cols_u])
         upper_file = os.path.join(folder, f"{prefix}_upper.txt")
-        with open(upper_file, 'w') as f:
+        with open(upper_file, 'w', encoding='utf-8') as f:
+            f.write(credit())
             f.write(f"# Upper surface BL - {naca}, alpha={alpha}\n")
             f.write("# " + "\t".join(cols_u) + "\n")
             np.savetxt(f, arr_u, fmt="%.6e", delimiter="\t")
@@ -1254,14 +1256,16 @@ class NFoilApp(ctk.CTk):
         cols_l = list(fl.keys())
         arr_l = np.column_stack([fl[c] for c in cols_l])
         lower_file = os.path.join(folder, f"{prefix}_lower.txt")
-        with open(lower_file, 'w') as f:
+        with open(lower_file, 'w', encoding='utf-8') as f:
+            f.write(credit())
             f.write(f"# Lower surface BL - {naca}, alpha={alpha}\n")
             f.write("# " + "\t".join(cols_l) + "\n")
             np.savetxt(f, arr_l, fmt="%.6e", delimiter="\t")
 
         # Write info file
         info_file = os.path.join(folder, f"{prefix}_info.txt")
-        with open(info_file, 'w') as f:
+        with open(info_file, 'w', encoding='utf-8') as f:
+            f.write(credit())
             f.write(f"Airfoil: {naca}\n")
             f.write(f"Alpha: {alpha}\n")
             f.write(f"Stagnation s: {data['sstag']:.6e}\n")
@@ -1274,9 +1278,12 @@ class NFoilApp(ctk.CTk):
 
         # Write Python loader script
         script_file = os.path.join(folder, f"plot_{prefix}.py")
-        with open(script_file, 'w') as f:
+        with open(script_file, 'w', encoding='utf-8') as f:
             f.write(f'''#!/usr/bin/env python3
-"""Auto-generated script to load and plot BL data for {naca}, alpha={alpha}."""
+"""Auto-generated script to load and plot BL data for {naca}, alpha={alpha}.
+
+{chr(10).join(CREDIT)}
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 

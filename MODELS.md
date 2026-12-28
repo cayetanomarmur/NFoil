@@ -26,7 +26,7 @@ from nfoil import extend_polar, write_aerodyn
 
 P = M.polar(np.arange(-20, 21))
 E = extend_polar(P, M.foil.x)                       # dict: alpha, cl, cd, cm, computed, stall, cdmax, join
-write_aerodyn('DU30.dat', E, Re=1e7, name='DU30')   # OpenFAST / AeroDyn airfoil file
+write_aerodyn('DU30.dat', E, Re=1e7, name='DU30')   # OpenFAST / AeroDyn airfoil file, and DU30_coords.txt
 ```
 
 The computed polar is kept up to 3° after stall (`margin`). The rest is **empirical, not computed**; `computed` tells which points are which. Compute enough angles to pass both stalls: `stall` is nan on a side without one.
@@ -38,7 +38,9 @@ The computed polar is kept up to 3° after stall (`margin`). The rest is **empir
 | Error in cl, 30 – 180° (rms) | 0.05 – 0.14 | 0.07 – 0.18 |
 | Error in cd, 30 – 180° (rms) | 0.02 – 0.07 | 0.14 – 0.20 |
 
-Errors are for NACA 0012 and 0021 at Re = 10⁶ against Sheldahl and Klimas (SAND80-2114), where the values for the 0021 are themselves partly synthesized. Cd,max comes from the coordinates (Timmer 2020, J. Phys. Conf. Ser. 1618, 052068) and is within 3 % of his measurements for the six sections checked. It is two-dimensional; for a finite blade give `cdmax`, e.g. Viterna's 1.11 + 0.018 AR. cm uses an assumed centre of pressure (mid-chord at 90°, 3/4 chord in reversed flow) and has not been compared with measurements. No unsteady (dynamic stall) parameters are written to the AeroDyn file.
+Errors are for NACA 0012 and 0021 at Re = 10⁶ against Sheldahl and Klimas (SAND80-2114), where the values for the 0021 are themselves partly synthesized. Cd,max comes from the coordinates (Timmer 2020, J. Phys. Conf. Ser. 1618, 052068) and is within 3 % of his measurements for the six sections checked. It is two-dimensional; for a finite blade give `cdmax`, e.g. Viterna's 1.11 + 0.018 AR. cm uses an assumed centre of pressure (mid-chord at 90°, 3/4 chord in reversed flow) and has not been compared with measurements. 
+
+The AeroDyn file includes the shape of the airfoil from a second file, `<name>_coords.txt`, which must be in the same folder. With `shape=False` it is not written. The header has the conditions and options of the calculation, the range computed and the maximum drag. No unsteady (dynamic stall) parameters are written, because OpenFAST calculates them from the polar. Both files were read with OpenFAST 5.0.
 
 ## Upgraded boundary-layer model
 

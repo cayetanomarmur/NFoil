@@ -82,6 +82,8 @@ E = nf.extend_polar(P, M.foil.x)             # from -180 to 180 degrees
 nf.write_aerodyn('DU97W300.dat', E, Re=3e6, name='DU 97-W-300')
 ```
 
+This writes `DU97W300.dat`, with the polar, and `DU97W300_coords.txt`, with the shape, which the first one includes: keep them together, and use names without spaces. The header has the conditions of the calculation and how to cite NFoil.
+
 **Other options**, to be set before solving:
 
 ```python
@@ -97,7 +99,7 @@ M.param.blmodel = 'xfoil'                    # closures of XFOIL, to compare the
 - NACA generator or coordinate file, flap, and preview with thickness.
 - Single points at an angle or at a lift coefficient, and polars with progress and stop. Reference polars can be drawn over the results.
 - Free, fixed or fully turbulent transition, and choice of boundary-layer model.
-- Export of all the results as text, and of polars to AeroDyn.
+- Export of all the results as text, and of polars to AeroDyn, with the shape of the airfoil. Every file says how to cite NFoil.
 
 **Polars from −180° to 180°**, shown, hidden and saved with buttons:
 
