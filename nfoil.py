@@ -43,7 +43,7 @@ from numba import njit
 __version__ = '2.0.0'
 
 # Written at the top of every text file that NFoil exports
-CREDIT = ('Extracted with NFoil %s, by Cayetano Martínez-Muriel' % __version__,
+CREDIT = ('Extracted with NFoil, by Cayetano Martínez-Muriel',
           'If you use these data, please cite:',
           'Martínez-Muriel, C. NFoil (2026), GitHub repository, https://github.com/cayetanomarmur/NFoil')
 
